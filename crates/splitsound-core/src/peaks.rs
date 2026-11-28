@@ -146,6 +146,111 @@ pub fn compute_peaks_planar(audio: &crate::audio::Stereo, buckets: usize) -> Pea
     Peaks { buckets, data }
 }
 
+/// Incremental planar stereo peak builder producing bit-exact `2 * buckets`
+/// peak bytes in O(buckets) memory.
+///
+/// Tracks shorter than `buckets` frames buffer into a tiny (<8 KiB at 960
+/// buckets) scratch pair and delegate to [`compute_peaks_planar_bytes`].
+pub struct StreamingPeaks {
+    frames: usize,
+    buckets: usize,
+    tiny: Option<(Vec<f32>, Vec<f32>)>,
+    pos: usize,
+    b_idx: usize,
+    b_end: usize,
+    cur_lo: f32,
+    cur_hi: f32,
+    data: Vec<u8>,
+}
+
+impl StreamingPeaks {
+    #[inline]
+    fn bucket_end(frames: usize, buckets: usize, b: usize) -> usize {
+        let start = ((b as u128 * frames as u128) / buckets as u128) as usize;
+        let mut end = (((b as u128 + 1) * frames as u128) / buckets as u128) as usize;
+        if end <= start {
+            end = start + 1;
+        }
+        end.min(frames)
+    }
+
+    /// Creates a streaming peak builder for `frames` stereo frames into `buckets`.
+    pub fn new(frames: usize, buckets: usize) -> Self {
+        let buckets = buckets.clamp(1, MAX_BUCKETS);
+        if frames < buckets {
+            return StreamingPeaks {
+                frames,
+                buckets,
+                tiny: Some((Vec::with_capacity(frames), Vec::with_capacity(frames))),
+                pos: 0,
+                b_idx: 0,
+                b_end: 0,
+                cur_lo: f32::INFINITY,
+                cur_hi: f32::NEG_INFINITY,
+                data: Vec::new(),
+            };
+        }
+        let b_end = Self::bucket_end(frames, buckets, 0);
+        StreamingPeaks {
+            frames,
+            buckets,
+            tiny: None,
+            pos: 0,
+            b_idx: 0,
+            b_end,
+            cur_lo: f32::INFINITY,
+            cur_hi: f32::NEG_INFINITY,
+            data: vec![0u8; buckets * 2],
+        }
+    }
+
+    /// Feeds the next contiguous planar stereo slice.
+    pub fn push(&mut self, left: &[f32], right: &[f32]) {
+        let n = left.len().min(right.len());
+        if let Some((tl, tr)) = self.tiny.as_mut() {
+            let take = n.min(self.frames.saturating_sub(tl.len()));
+            tl.extend_from_slice(&left[..take]);
+            tr.extend_from_slice(&right[..take]);
+            self.pos = tl.len();
+            return;
+        }
+        let mut off = 0usize;
+        while off < n && self.b_idx < self.buckets && self.pos < self.frames {
+            let take = (self.b_end - self.pos).min(n - off);
+            let (lo_l, hi_l) = minmax_slice(&left[off..off + take]);
+            let (lo_r, hi_r) = minmax_slice(&right[off..off + take]);
+            self.cur_lo = self.cur_lo.min(lo_l).min(lo_r);
+            self.cur_hi = self.cur_hi.max(hi_l).max(hi_r);
+            off += take;
+            self.pos += take;
+
+            if self.pos == self.b_end {
+                if self.cur_lo <= self.cur_hi {
+                    self.data[2 * self.b_idx] = quantise(self.cur_lo) as u8;
+                    self.data[2 * self.b_idx + 1] = quantise(self.cur_hi) as u8;
+                }
+                self.b_idx += 1;
+                self.cur_lo = f32::INFINITY;
+                self.cur_hi = f32::NEG_INFINITY;
+                if self.b_idx < self.buckets {
+                    self.b_end = Self::bucket_end(self.frames, self.buckets, self.b_idx);
+                }
+            }
+        }
+    }
+
+    /// Returns the raw `2 * buckets` signed-byte peak payload.
+    pub fn finish_bytes(self) -> Vec<u8> {
+        if let Some((tl, tr)) = self.tiny {
+            return compute_peaks_planar_bytes(
+                &crate::audio::Stereo::from_channels(tl, tr),
+                self.buckets,
+            );
+        }
+        self.data
+    }
+}
+
 /// Raw `u8`-typed peak bytes (`2 * buckets`) for interleaved `samples`.
 pub fn compute_peaks_bytes(samples: &[f32], channels: usize, buckets: usize) -> Vec<u8> {
     compute_peaks(samples, channels, buckets)
@@ -231,5 +336,42 @@ mod tests {
         assert_eq!(p(b"foo").to_base64(), "Zm9v");
         assert_eq!(p(b"foobar").to_base64(), "Zm9vYmFy");
         assert_eq!(p(&[0x81, 0x7f]).to_base64(), "gX8=");
+    }
+
+    #[test]
+    fn streaming_peaks_matches_batch_bit_exact() {
+        use crate::audio::Stereo;
+
+        let chunks = [1usize, 5, 19, 128, 1_009, 8_192];
+        for len in [0usize, 1, 10, 959, 960, 961, 50_000] {
+            let mut left = Vec::with_capacity(len);
+            let mut right = Vec::with_capacity(len);
+            for i in 0..len {
+                let v = match i % 257 {
+                    0 => f32::NAN,
+                    1 => 1.75,
+                    2 => -1.5,
+                    _ => ((i as f32 * 0.043).sin()) * 0.85,
+                };
+                left.push(v);
+                right.push(-v * 0.7);
+            }
+            let stereo = Stereo::from_channels(left, right);
+            let want = compute_peaks_planar_bytes(&stereo, 960);
+            let mut stream = StreamingPeaks::new(len, 960);
+            let mut pos = 0usize;
+            let mut ci = 0usize;
+            while pos < len {
+                let take = chunks[ci % chunks.len()].min(len - pos);
+                stream.push(
+                    &stereo.left[pos..pos + take],
+                    &stereo.right[pos..pos + take],
+                );
+                pos += take;
+                ci += 1;
+            }
+            let got = stream.finish_bytes();
+            assert_eq!(got, want, "peaks len={len}");
+        }
     }
 }

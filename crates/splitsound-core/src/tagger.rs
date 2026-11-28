@@ -453,6 +453,44 @@ impl Tagger {
         self.score_with_hop_filtered(mono_32k, hop, |_| true, on_window)
     }
 
+    /// Scores a single window of at most [`WINDOW`] samples (zero-padding any
+    /// tail) and accumulates per-class `max` and `sum`.
+    pub(crate) fn run_window_into(
+        &mut self,
+        samples: &[f32],
+        max: &mut [f32],
+        sum: &mut [f64],
+        first: bool,
+    ) -> Result<()> {
+        let available = WINDOW.min(samples.len());
+        self.window[..available].copy_from_slice(&samples[..available]);
+        self.window[available..].fill(0.0);
+        let input =
+            TensorRef::from_array_view(([1usize, WINDOW], &self.window[..])).map_err(run_error)?;
+        let outputs = self
+            .session
+            .run(ort::inputs!["waveform" => input])
+            .map_err(run_error)?;
+        let value = outputs
+            .get("probs")
+            .ok_or_else(|| Error::internal("tagger: graph has no `probs` output"))?;
+        let (_, probs) = value.try_extract_tensor::<f32>().map_err(run_error)?;
+        if probs.len() != NUM_CLASSES {
+            return Err(Error::internal(format!(
+                "tagger: expected {NUM_CLASSES} classes, got {}",
+                probs.len()
+            )));
+        }
+        for (c, p) in probs.iter().enumerate() {
+            let p = if p.is_finite() { *p } else { 0.0 };
+            if first || p > max[c] {
+                max[c] = p;
+            }
+            sum[c] += f64::from(p);
+        }
+        Ok(())
+    }
+
     /// [`Tagger::score_with_hop`], scoring only windows where `keep_window(start)`
     /// returns `true`. If `keep_window` rejects every window, falls back to the
     /// single highest-energy window so callers never receive an empty pass on a
@@ -475,15 +513,10 @@ impl Tagger {
                 .iter()
                 .copied()
                 .max_by(|&a, &b| {
-                    let energy = |st: usize| -> f64 {
-                        let end = (st + WINDOW).min(mono_32k.len());
-                        mono_32k[st..end]
-                            .iter()
-                            .step_by(8)
-                            .map(|&v| f64::from(v) * f64::from(v))
-                            .sum()
-                    };
-                    energy(a).total_cmp(&energy(b))
+                    let end_a = (a + WINDOW).min(mono_32k.len());
+                    let end_b = (b + WINDOW).min(mono_32k.len());
+                    window_fallback_energy(&mono_32k[a..end_a])
+                        .total_cmp(&window_fallback_energy(&mono_32k[b..end_b]))
                 })
                 .unwrap_or(0);
             starts.push(best);
@@ -491,32 +524,8 @@ impl Tagger {
         let mut max = vec![0f32; NUM_CLASSES];
         let mut sum = vec![0f64; NUM_CLASSES];
         for (i, &start) in starts.iter().enumerate() {
-            let available = WINDOW.min(mono_32k.len().saturating_sub(start));
-            self.window[..available].copy_from_slice(&mono_32k[start..start + available]);
-            self.window[available..].fill(0.0);
-            let input = TensorRef::from_array_view(([1usize, WINDOW], &self.window[..]))
-                .map_err(run_error)?;
-            let outputs = self
-                .session
-                .run(ort::inputs!["waveform" => input])
-                .map_err(run_error)?;
-            let value = outputs
-                .get("probs")
-                .ok_or_else(|| Error::internal("tagger: graph has no `probs` output"))?;
-            let (_, probs) = value.try_extract_tensor::<f32>().map_err(run_error)?;
-            if probs.len() != NUM_CLASSES {
-                return Err(Error::internal(format!(
-                    "tagger: expected {NUM_CLASSES} classes, got {}",
-                    probs.len()
-                )));
-            }
-            for (c, p) in probs.iter().enumerate() {
-                let p = if p.is_finite() { *p } else { 0.0 };
-                if i == 0 || p > max[c] {
-                    max[c] = p;
-                }
-                sum[c] += f64::from(p);
-            }
+            let end = (start + WINDOW).min(mono_32k.len());
+            self.run_window_into(&mono_32k[start..end], &mut max, &mut sum, i == 0)?;
             on_window(i + 1, starts.len())?;
         }
         let n = starts.len().max(1) as f64;
@@ -525,6 +534,115 @@ impl Tagger {
             mean: sum.iter().map(|s| (s / n) as f32).collect(),
             windows: starts.len(),
         })
+    }
+}
+
+/// Subsampled energy used to select the fallback window when every window is
+/// rejected by `keep_window`.
+#[inline]
+pub(crate) fn window_fallback_energy(samples: &[f32]) -> f64 {
+    samples
+        .iter()
+        .step_by(8)
+        .map(|&v| f64::from(v) * f64::from(v))
+        .sum()
+}
+
+/// Bounded-memory (`<= 2 * WINDOW` = 2.56 MiB) streaming dispatcher for
+/// non-overlapping (`hop == WINDOW`) tagger windows.
+///
+/// Matches [`Tagger::score_with_hop_filtered`] with `hop == WINDOW` bit-for-bit,
+/// including empty input (one zero-padded window) and the highest-energy
+/// fallback (last window wins on exact ties, matching `Iterator::max_by`).
+pub(crate) struct StreamingWindowBuffer {
+    expected_len: usize,
+    emitted: usize,
+    win_start: usize,
+    cur: Vec<f32>,
+    scored: usize,
+    fallback: Vec<f32>,
+    fallback_energy: f64,
+    has_fallback: bool,
+}
+
+impl StreamingWindowBuffer {
+    pub(crate) fn new(expected_len: usize) -> Self {
+        Self {
+            expected_len,
+            emitted: 0,
+            win_start: 0,
+            cur: Vec::with_capacity(WINDOW.min(expected_len.max(1))),
+            scored: 0,
+            fallback: Vec::new(),
+            fallback_energy: f64::NEG_INFINITY,
+            has_fallback: false,
+        }
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        samples: &[f32],
+        keep_window: &mut impl FnMut(usize) -> bool,
+        score_window: &mut impl FnMut(&[f32], usize) -> Result<()>,
+    ) -> Result<()> {
+        let mut rem = samples
+            .len()
+            .min(self.expected_len.saturating_sub(self.emitted));
+        let mut off = 0usize;
+        while rem > 0 {
+            let space = WINDOW - self.cur.len();
+            let take = rem.min(space);
+            self.cur.extend_from_slice(&samples[off..off + take]);
+            off += take;
+            rem -= take;
+            self.emitted += take;
+            if self.cur.len() == WINDOW {
+                self.dispatch_current(keep_window, score_window)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(
+        mut self,
+        keep_window: &mut impl FnMut(usize) -> bool,
+        score_window: &mut impl FnMut(&[f32], usize) -> Result<()>,
+    ) -> Result<usize> {
+        if !self.cur.is_empty() || self.win_start == 0 {
+            self.dispatch_current(keep_window, score_window)?;
+        }
+        if self.scored == 0 && self.has_fallback {
+            score_window(&self.fallback, 0)?;
+            self.scored = 1;
+        }
+        Ok(self.scored)
+    }
+
+    fn dispatch_current(
+        &mut self,
+        keep_window: &mut impl FnMut(usize) -> bool,
+        score_window: &mut impl FnMut(&[f32], usize) -> Result<()>,
+    ) -> Result<()> {
+        let start = self.win_start;
+        self.win_start += WINDOW;
+        if keep_window(start) {
+            let idx = self.scored;
+            self.scored += 1;
+            self.has_fallback = false;
+            self.fallback.clear();
+            self.fallback.shrink_to_fit();
+            score_window(&self.cur, idx)?;
+        } else if self.scored == 0 {
+            let e = window_fallback_energy(&self.cur);
+            if !self.has_fallback || e.total_cmp(&self.fallback_energy).is_ge() {
+                self.fallback.clear();
+                self.fallback.extend_from_slice(&self.cur);
+                self.fallback_energy = e;
+                self.has_fallback = true;
+            }
+        }
+        self.cur.clear();
+        Ok(())
     }
 }
 
@@ -723,5 +841,117 @@ mod tests {
         assert_eq!(SplitMode::Band.stems().len(), 4);
         assert_eq!(SplitMode::All.stems().len(), 6);
         assert_eq!(serde_json::to_string(&SplitMode::All).unwrap(), "\"all\"");
+    }
+
+    #[test]
+    fn streaming_window_buffer_matches_hop_filtered_exact() {
+        use crate::resample::{StreamResampler, resample};
+
+        // Compare streaming resampler -> StreamingWindowBuffer against one-shot
+        // resample -> window_starts_with_hop + fallback selection across lengths,
+        // active masks, and exact-tie fallback cases.
+        for frames_44k in [0usize, 10_000, 441_000, 441_002, 1_100_000] {
+            let mono_44k: Vec<f32> = (0..frames_44k)
+                .map(|i| {
+                    let amp = if i < frames_44k / 3 {
+                        0.1
+                    } else if i < 2 * frames_44k / 3 {
+                        0.8
+                    } else {
+                        0.3
+                    };
+                    amp * (i as f32 * 0.02).sin()
+                })
+                .collect();
+            let batch_32k = resample(std::slice::from_ref(&mono_44k), 44_100, 32_000)
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap();
+
+            for mode in ["all", "second_only", "none_fallback"] {
+                let keep_ref = |start: usize| match mode {
+                    "all" => true,
+                    "second_only" => start == WINDOW,
+                    _ => false,
+                };
+                let all_starts = window_starts_with_hop(batch_32k.len(), WINDOW);
+                let mut want_starts: Vec<usize> = all_starts
+                    .iter()
+                    .copied()
+                    .filter(|&s| keep_ref(s))
+                    .collect();
+                if want_starts.is_empty() && !all_starts.is_empty() {
+                    let best = all_starts
+                        .iter()
+                        .copied()
+                        .max_by(|&a, &b| {
+                            let ea = window_fallback_energy(
+                                &batch_32k[a..(a + WINDOW).min(batch_32k.len())],
+                            );
+                            let eb = window_fallback_energy(
+                                &batch_32k[b..(b + WINDOW).min(batch_32k.len())],
+                            );
+                            ea.total_cmp(&eb)
+                        })
+                        .unwrap_or(0);
+                    want_starts.push(best);
+                }
+                let want_windows: Vec<Vec<f32>> = want_starts
+                    .iter()
+                    .map(|&s| batch_32k[s..(s + WINDOW).min(batch_32k.len())].to_vec())
+                    .collect();
+
+                let expected_32k = (frames_44k as u64 * 32_000).div_ceil(44_100) as usize;
+                assert_eq!(expected_32k, batch_32k.len());
+                let mut rs = StreamResampler::new(44_100, 32_000, 1).unwrap();
+                let mut buf = StreamingWindowBuffer::new(expected_32k);
+                let mut rs_out = [Vec::new()];
+                let mut got_windows: Vec<Vec<f32>> = Vec::new();
+                let mut keep_stream = |start: usize| match mode {
+                    "all" => true,
+                    "second_only" => start == WINDOW,
+                    _ => false,
+                };
+                let mut collect = |samples: &[f32], _idx: usize| -> Result<()> {
+                    got_windows.push(samples.to_vec());
+                    Ok(())
+                };
+
+                let mut pos = 0usize;
+                while pos < frames_44k {
+                    let end = (pos + 16_384).min(frames_44k);
+                    rs_out[0].clear();
+                    rs.push(&[&mono_44k[pos..end]], &mut rs_out).unwrap();
+                    buf.push(&rs_out[0], &mut keep_stream, &mut collect)
+                        .unwrap();
+                    pos = end;
+                }
+                rs_out[0].clear();
+                rs.finish(&mut rs_out).unwrap();
+                buf.push(&rs_out[0], &mut keep_stream, &mut collect)
+                    .unwrap();
+                let count = buf.finish(&mut keep_stream, &mut collect).unwrap();
+                assert_eq!(count, want_windows.len(), "frames={frames_44k} mode={mode}");
+                assert_eq!(got_windows, want_windows, "frames={frames_44k} mode={mode}");
+            }
+        }
+
+        // Exact energy tie: last window must win (matching Iterator::max_by).
+        let mut tie_buf = StreamingWindowBuffer::new(WINDOW * 2);
+        let win_a = vec![0.25f32; WINDOW];
+        let mut win_b = vec![0.25f32; WINDOW];
+        win_b[1] = 0.99; // index 1 is skipped by step_by(8) so energies tie identically
+        let mut chosen: Vec<Vec<f32>> = Vec::new();
+        let mut reject_all = |_: usize| false;
+        let mut record = |s: &[f32], _: usize| -> Result<()> {
+            chosen.push(s.to_vec());
+            Ok(())
+        };
+        tie_buf.push(&win_a, &mut reject_all, &mut record).unwrap();
+        tie_buf.push(&win_b, &mut reject_all, &mut record).unwrap();
+        let count = tie_buf.finish(&mut reject_all, &mut record).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(chosen[0][1], 0.99, "last tied window must win");
     }
 }

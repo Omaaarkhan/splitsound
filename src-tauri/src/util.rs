@@ -197,24 +197,85 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
-/// Atomically copies `src` to `dst`, using APFS copy-on-write `clonefile` on
-/// macOS when on the same volume and falling back to a 512 KiB buffered atomic
-/// temp+rename copy elsewhere.
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = remove_dir_all_retry(&self.0);
+    }
+}
+
+/// Atomically creates an exclusively owned sibling temporary directory via
+/// `mkdir`, guaranteeing no symlink or pre-existing entry is ever followed or
+/// removed outside our private staging directory.
+fn create_exclusive_temp_dir(dir: &Path) -> io::Result<TempDirGuard> {
+    for _ in 0..32 {
+        let candidate = dir.join(format!(".copy.tmp-{}", &new_session_id()[..16]));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(TempDirGuard(candidate)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "couldn't allocate an exclusive temporary directory",
+    ))
+}
+
+#[cfg(windows)]
+fn clear_readonly_if_set(path: &Path) -> bool {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.is_file()
+    {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            return fs::set_permissions(path, perms).is_ok();
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn restore_readonly_if_file(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_file() {
+        let mut perms = meta.permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(path, perms)?;
+    }
+    Ok(())
+}
+
+/// Atomically copies `src` to `dst` inside an exclusively created sibling
+/// temporary directory, using APFS copy-on-write `clonefile` on macOS when on
+/// the same volume and falling back to `fs::copy` (`copy_file_range` / reflinks
+/// on Linux, `CopyFileExW` on Windows). On Windows, clears any read-only
+/// attribute on the staged file and any pre-existing regular destination before
+/// atomic rename into `dst`, restoring the destination's read-only attribute if
+/// replacement fails.
 pub fn copy_file_fast(src: &Path, dst: &Path) -> io::Result<()> {
     let dir = dst
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
-    let name = dst
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
-    let tmp = dir.join(format!(
-        ".{}.tmp-{}",
-        name.to_string_lossy(),
-        &new_session_id()[..8]
-    ));
+    if dst.file_name().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path has no file name",
+        ));
+    }
+    let src_meta = fs::metadata(src)?;
+    if !src_meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+    }
+
+    let tmp_dir = create_exclusive_temp_dir(dir)?;
+    let tmp = tmp_dir.0.join("part");
 
     #[cfg(target_os = "macos")]
-    {
+    let copied = {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
         if let (Ok(c_src), Ok(c_tmp)) = (
@@ -222,37 +283,34 @@ pub fn copy_file_fast(src: &Path, dst: &Path) -> io::Result<()> {
             CString::new(tmp.as_os_str().as_bytes()),
         ) {
             // SAFETY: both pointers are NUL-terminated C strings live across the syscall.
-            let rc = unsafe { libc::clonefile(c_src.as_ptr(), c_tmp.as_ptr(), 0) };
-            if rc == 0 {
-                if let Err(e) = rename_retry(&tmp, dst) {
-                    let _ = remove_file_retry(&tmp);
-                    return Err(e);
-                }
-                return Ok(());
-            }
-            let _ = remove_file_retry(&tmp);
+            unsafe { libc::clonefile(c_src.as_ptr(), c_tmp.as_ptr(), 0) == 0 }
+        } else {
+            false
         }
-    }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let copied = false;
 
-    let mut reader = fs::File::open(src)?;
-    let mut writer = fs::File::create_new(&tmp)?;
-    let res = (|| {
-        let mut buf = vec![0u8; 1 << 19];
-        loop {
-            let n = match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            };
-            writer.write_all(&buf[..n])?;
+    if !copied {
+        fs::copy(src, &tmp)?;
+    }
+    #[cfg(windows)]
+    let cleared_dst_readonly = {
+        let _ = clear_readonly_if_set(&tmp);
+        clear_readonly_if_set(dst)
+    };
+    let res = rename_retry(&tmp, dst);
+    #[cfg(windows)]
+    if let Err(rename_err) = res {
+        if cleared_dst_readonly && let Err(restore_err) = restore_readonly_if_file(dst) {
+            return Err(io::Error::new(
+                rename_err.kind(),
+                format!(
+                    "{rename_err} (also failed to restore destination read-only attribute: {restore_err})"
+                ),
+            ));
         }
-        writer.flush()?;
-        drop(writer);
-        rename_retry(&tmp, dst)
-    })();
-    if res.is_err() {
-        let _ = remove_file_retry(&tmp);
+        return Err(rename_err);
     }
     res
 }
@@ -538,5 +596,79 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         assert_eq!(nf_calls, 1);
+    }
+
+    #[test]
+    fn copy_file_fast_copies_content_and_replaces_existing() {
+        let dir = std::env::temp_dir().join(format!("ss-test-{}", new_session_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("source.bin");
+        let dst = dir.join("dest.bin");
+        let payload: Vec<u8> = (0..131_072u32).map(|i| (i % 251) as u8).collect();
+        fs::write(&src, &payload).unwrap();
+
+        copy_file_fast(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), payload);
+
+        let updated = b"replacement payload".to_vec();
+        fs::write(&src, &updated).unwrap();
+        copy_file_fast(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), updated);
+
+        #[cfg(unix)]
+        {
+            let victim = dir.join("victim.bin");
+            fs::write(&victim, b"untouched").unwrap();
+            let link_dst = dir.join("link-dest.bin");
+            std::os::unix::fs::symlink(&victim, &link_dst).unwrap();
+            copy_file_fast(&src, &link_dst).unwrap();
+            assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+            assert_eq!(fs::read(&link_dst).unwrap(), updated);
+            assert!(
+                !link_dst
+                    .symlink_metadata()
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(!is_atomic_temp(&name), "leftover temp file {name}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn copy_file_fast_cleans_up_temp_files_on_error() {
+        let dir = std::env::temp_dir().join(format!("ss-test-{}", new_session_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let out_dir = dir.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        // Missing source fails cleanly with no temp files created.
+        let err = copy_file_fast(&dir.join("missing.bin"), &out_dir.join("a.bin")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        // Directory source is rejected before copy/clone.
+        let err = copy_file_fast(&dir, &out_dir.join("dir.bin")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Destination is an existing directory: copy/clone creates the temp file
+        // and rename fails, so cleanup must remove the temp file.
+        let src = dir.join("src.bin");
+        fs::write(&src, b"hello world").unwrap();
+        let blocked_dst = out_dir.join("existing-dir");
+        fs::create_dir_all(&blocked_dst).unwrap();
+        assert!(copy_file_fast(&src, &blocked_dst).is_err());
+
+        let remaining: Vec<_> = fs::read_dir(&out_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(remaining, vec!["existing-dir".to_string()]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

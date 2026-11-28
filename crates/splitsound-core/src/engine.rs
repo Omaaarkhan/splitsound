@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Instant;
 
 use crate::analyze::{
-    StemStats, analyze_stereo, analyze_stereo_with_activity, precompute_mix_rms,
+    StemStats, StreamingStemAnalyzer, analyze_stereo, precompute_mix_rms,
     precompute_mix_rms_interleaved,
 };
 use crate::audio::{SAMPLE_RATE, Stereo, TAGGER_SAMPLE_RATE};
@@ -19,18 +19,21 @@ use crate::decode::{Artwork, DecodeLimits, SourceInfo, decode_file};
 use crate::error::{Error, ErrorCode, Result};
 use crate::export::{ExportFormat, export_audio, export_mixdown_streaming};
 use crate::manifest::ModelKind;
-use crate::peaks::{Peaks, compute_peaks, compute_peaks_planar_bytes};
+use crate::peaks::{Peaks, StreamingPeaks, compute_peaks};
 use crate::progress::{PlannedStep, Progress, Stage, Tracker, check_cancelled};
 use crate::resample::StreamResampler;
 use crate::runtime::{Acceleration, Provider, Runtime, RuntimeConfig, SessionConfig};
 use crate::separate::chunk::{
-    SegmentModel, TrackSource, count_segments, normalize_params_stereo, separate_track_source,
+    FrameSink, SegmentModel, TrackSource, count_segments, normalize_params_stereo,
+    separate_track_source, separate_track_streaming,
 };
 use crate::separate::models::{SeparatorKind, open_segment_model_with_threads};
 use crate::separate::pipeline::{Pass, PassInput, SplitOptions, passes, remainder_stem};
 use crate::store::{DownloadObserver, ModelSource, ModelStatus, ModelStore};
-use crate::tagger::{Detection, InstrumentMap, SplitMode, StemId, Tagger, suggest_mode};
-use crate::wav::{MappedWav, write_wav_f32, write_wav_f32_nosync};
+use crate::tagger::{
+    Detection, InstrumentMap, SplitMode, StemId, StreamingWindowBuffer, Tagger, suggest_mode,
+};
+use crate::wav::{MappedWav, TempFile, WavWriter};
 
 /// Id of the tagger model in the manifest.
 pub const TAGGER_MODEL: &str = "efficientat_mn10_as";
@@ -587,11 +590,64 @@ impl Engine {
         }
     }
 
+    /// Bounded-RAM (`<= 2.6 MiB`) streaming tagger for non-overlapping
+    /// (`hop == WINDOW`) windows. Folds stereo input to mono in 16k-frame
+    /// chunks, resamples incrementally to 32 kHz, and scores kept 10 s windows
+    /// on the fly without allocating a full-track resampled buffer.
+    fn tag_frames_streaming(
+        &self,
+        total_frames: usize,
+        active_mask: Option<&[bool]>,
+        progress: &dyn Progress,
+        mut fill_mono: impl FnMut(usize, usize, &mut Vec<f32>),
+    ) -> Result<Vec<f32>> {
+        // 16,384 stereo frames -> 64 KiB mono chunk (fits in L1/L2 cache).
+        const MONO_CHUNK: usize = 16_384;
+
+        let expected_32k = (total_frames as u64 * u64::from(TAGGER_SAMPLE_RATE))
+            .div_ceil(u64::from(SAMPLE_RATE)) as usize;
+        let mut mono_chunk = Vec::with_capacity(MONO_CHUNK.min(total_frames));
+
+        self.with_tagger(|slot| {
+            slot.resampler.reset();
+            let mut rs_out = [Vec::with_capacity(
+                slot.resampler.max_output_for(MONO_CHUNK) + 64,
+            )];
+            let mut win_buf = StreamingWindowBuffer::new(expected_32k);
+            let mut max = vec![0f32; crate::tagger::NUM_CLASSES];
+            let mut sum = vec![0f64; crate::tagger::NUM_CLASSES];
+
+            let mut keep_window = |start: usize| window_active_in_mask(start, active_mask);
+
+            let tagger = &mut slot.tagger;
+            let mut score_window = |samples: &[f32], idx: usize| -> Result<()> {
+                check_cancelled(progress)?;
+                tagger.run_window_into(samples, &mut max, &mut sum, idx == 0)?;
+                check_cancelled(progress)
+            };
+
+            let mut pos = 0usize;
+            while pos < total_frames {
+                check_cancelled(progress)?;
+                let end = (pos + MONO_CHUNK).min(total_frames);
+                mono_chunk.clear();
+                fill_mono(pos, end, &mut mono_chunk);
+                rs_out[0].clear();
+                slot.resampler.push(&[&mono_chunk], &mut rs_out)?;
+                win_buf.push(&rs_out[0], &mut keep_window, &mut score_window)?;
+                pos = end;
+            }
+            rs_out[0].clear();
+            slot.resampler.finish(&mut rs_out)?;
+            win_buf.push(&rs_out[0], &mut keep_window, &mut score_window)?;
+            win_buf.finish(&mut keep_window, &mut score_window)?;
+            Ok(max)
+        })
+    }
+
     /// Tagger maxima for stereo slices `left`/`right`, with `hop` samples (at
-    /// 32 kHz) between windows. Streams mono fold-down in bounded chunks to
-    /// avoid full-track temporary allocations, shrinks oversized resampler
-    /// capacity afterwards, and optionally skips 10 s windows containing no
-    /// active 100 ms frames from `active_mask`.
+    /// 32 kHz) between windows. Uses O(WINDOW) streaming for `hop == WINDOW`
+    /// and bounded chunked mono fold-down otherwise.
     fn tag_slice_scores(
         &self,
         left: &[f32],
@@ -600,14 +656,21 @@ impl Engine {
         active_mask: Option<&[bool]>,
         progress: &dyn Progress,
     ) -> Result<Vec<f32>> {
-        // 16,384 stereo frames -> 64 KiB mono chunk (fits in L1/L2 cache).
-        const MONO_CHUNK: usize = 16_384;
-        // Release `TaggerSlot::resampled` when a long track inflated it past 4 MiB (~32 s).
-        const MAX_RETAINED_FLOATS: usize = 1_048_576;
-        // 100 ms at 32 kHz = 3,200 samples (exact integer ratio to 4,410 @ 44.1 kHz).
-        const MASK_STEP_32K: usize = TAGGER_SAMPLE_RATE as usize / 10;
-
         let len = left.len().min(right.len());
+        if hop == crate::tagger::WINDOW {
+            return self.tag_frames_streaming(len, active_mask, progress, |start, end, dst| {
+                dst.extend(
+                    left[start..end]
+                        .iter()
+                        .zip(&right[start..end])
+                        .map(|(l, r)| 0.5 * (l + r)),
+                );
+            });
+        }
+        // Buffered window path (hop != WINDOW).
+        const MONO_CHUNK: usize = 16_384;
+        const MAX_RETAINED_FLOATS: usize = 1_048_576;
+
         let mut mono_chunk = Vec::with_capacity(MONO_CHUNK.min(len));
         self.with_tagger(|slot| {
             slot.resampler.reset();
@@ -634,20 +697,7 @@ impl Engine {
             let res = slot.tagger.score_with_hop_filtered(
                 &mono_32k,
                 hop,
-                |start| match active_mask {
-                    None | Some([]) => true,
-                    Some(mask) => {
-                        let first = start / MASK_STEP_32K;
-                        let last = (start + crate::tagger::WINDOW)
-                            .div_ceil(MASK_STEP_32K)
-                            .min(mask.len());
-                        if first >= last {
-                            false
-                        } else {
-                            mask[first..last].iter().any(|&a| a)
-                        }
-                    }
-                },
+                |start| window_active_in_mask(start, active_mask),
                 &mut |_, _| check_cancelled(progress),
             );
             slot.resampled = if mono_32k.capacity() > MAX_RETAINED_FLOATS {
@@ -657,6 +707,36 @@ impl Engine {
             };
             Ok(res?.max)
         })
+    }
+
+    /// Streaming zero-full-copy post-split stem tagging directly from a
+    /// memory-mapped finished stem WAV file (O(WINDOW) RAM).
+    fn detect_in_mapped_stem(
+        &self,
+        stem_wav: &MappedWav,
+        stem: StemId,
+        mode: SplitMode,
+        active_mask: &[bool],
+        progress: &dyn Progress,
+    ) -> Result<Vec<Detection>> {
+        let ch = stem_wav.channels();
+        let frames = stem_wav.frames();
+        let samples = stem_wav.samples();
+        let scores =
+            self.tag_frames_streaming(frames, Some(active_mask), progress, |s, e, dst| {
+                if ch == 2 {
+                    dst.extend(
+                        samples[s * 2..e * 2]
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|pair| 0.5 * (pair[0] + pair[1])),
+                    );
+                } else {
+                    dst.extend_from_slice(&samples[s..e]);
+                }
+            })?;
+        Ok(self.instrument_map.detect_in_stem(&scores, stem, mode))
     }
 
     /// Tagger maxima for `audio`, with `hop` samples (at 32 kHz) between
@@ -730,8 +810,8 @@ impl Engine {
     ) -> Result<DetectOutcome> {
         // Exactly 10.0 s at 44.1 kHz -> 320,000 samples at 32 kHz (one tagger
         // window, avoiding a 90%-zero-padded second window on 11 s SCNet excerpts).
-        const PREVIEW_TAG_SAMPLES: usize =
-            (crate::tagger::WINDOW as u64 * SAMPLE_RATE as u64 / TAGGER_SAMPLE_RATE as u64) as usize;
+        const PREVIEW_TAG_SAMPLES: usize = (crate::tagger::WINDOW as u64 * SAMPLE_RATE as u64
+            / TAGGER_SAMPLE_RATE as u64) as usize;
 
         let missing: Vec<String> = [PREVIEW_MODEL, TAGGER_MODEL]
             .into_iter()
@@ -813,7 +893,9 @@ impl Engine {
                 seg_l[trim + m..].fill(0.0);
                 seg_r[trim + m..].fill(0.0);
             }
-            loaded.model.run_segment(&seg_l, &seg_r, &wanted, &mut out)?;
+            loaded
+                .model
+                .run_segment(&seg_l, &seg_r, &wanted, &mut out)?;
             other_l.clear();
             other_l.extend_from_slice(&excerpt.left);
             other_r.clear();
@@ -849,7 +931,8 @@ impl Engine {
                 } else {
                     (&other_l[..], &other_r[..])
                 };
-                let ratio_db = (10.0 * (slice_energy(sl, sr) / mix_energy).max(1e-20).log10()) as f32;
+                let ratio_db =
+                    (10.0 * (slice_energy(sl, sr) / mix_energy).max(1e-20).log10()) as f32;
                 slot_ev.1 = slot_ev.1.max(ratio_db);
                 if ratio_db <= HEARD_FLOOR_DB {
                     continue;
@@ -891,24 +974,6 @@ impl Engine {
     ) -> Result<Vec<Detection>> {
         // Back-to-back windows: half the work of the reference schedule.
         let scores = self.tag_scores(stem_audio, crate::tagger::WINDOW, progress)?;
-        Ok(self.instrument_map.detect_in_stem(&scores, stem, mode))
-    }
-
-    fn detect_in_stem_with_mask(
-        &self,
-        stem_audio: &Stereo,
-        stem: StemId,
-        mode: SplitMode,
-        active_mask: &[bool],
-        progress: &dyn Progress,
-    ) -> Result<Vec<Detection>> {
-        let scores = self.tag_slice_scores(
-            &stem_audio.left,
-            &stem_audio.right,
-            crate::tagger::WINDOW,
-            Some(active_mask),
-            progress,
-        )?;
         Ok(self.instrument_map.detect_in_stem(&scores, stem, mode))
     }
 
@@ -1110,8 +1175,7 @@ impl Engine {
             // reload, so release it after every pass (including cancelled or
             // failed runs) rather than keeping it pinned across SCNet/Demucs or
             // after an early exit.
-            let drop_after =
-                duration_sec > 300.0 || entry.kind == ModelKind::MelbandRoformer;
+            let drop_after = duration_sec > 300.0 || entry.kind == ModelKind::MelbandRoformer;
             // Load time counts as the first few percent of the step.
             let result = tracker.update(0.03).and_then(|()| {
                 let src = match (pass.input, residual.as_ref()) {
@@ -1271,8 +1335,9 @@ impl Engine {
         }
         let downloads = steps.len();
         steps.extend(self.separation_steps(&plan, audio_sec)?);
-        // Measuring and saving the stems of a pass happens at the end of
-        // that pass's step; these two steps cover the remainder stem.
+        // Each pass streams its stems straight to disk alongside stats/peaks;
+        // `analyze_step` covers post-split instrument tagging and the final
+        // step marks completion.
         let analyze_step = steps.len();
         steps.push(PlannedStep {
             stage: Stage::Analyzing,
@@ -1302,8 +1367,9 @@ impl Engine {
                 .install(&m.id, request.accept_restricted, &Bridge(&tracker))?;
         }
 
-        // Stages 2 to 4: separate; measure, name, peak-scan and save each stem
-        // as it arrives, then let go of it.
+        // Stages 2 to 4: stream every pass directly to staged WAV files while
+        // computing StemStats, 100 ms activity masks, and 960-bucket peaks in
+        // O(segment_len) audio memory regardless of track length.
         std::fs::create_dir_all(out_dir).map_err(|e| Error::from_write(&e, out_dir))?;
         let mix_rms = match &mix {
             TrackSource::Planar(s) => precompute_mix_rms(s, SAMPLE_RATE),
@@ -1313,50 +1379,103 @@ impl Engine {
         };
         let remainder = remainder_stem(options.mode);
         let tag = request.tag_stems && self.store.is_installed(TAGGER_MODEL);
-        let mut results: Vec<StemResult> = Vec::new();
-        let model_ids = self.run_passes_source(
+
+        // Fail early, before any work, if a model is missing.
+        for pass in &plan {
+            if !self.store.is_installed(pass.model_id) {
+                let entry = self.store.manifest().get(pass.model_id)?;
+                return Err(Error::new(
+                    ErrorCode::ModelMissing,
+                    format!("The model \u{201c}{}\u{201d} is not installed", entry.name),
+                ));
+            }
+        }
+
+        let len = mix.len();
+        let duration_sec = len as f64 / f64::from(SAMPLE_RATE);
+        let mut slot = self.lock_separator()?;
+        let mut model_ids = Vec::with_capacity(plan.len());
+        let staged = run_streaming_plan_to_dir(
             mix,
-            options,
             &plan,
-            &tracker,
-            downloads,
-            &mut |id, audio| {
-                if id == remainder {
-                    tracker.begin(analyze_step)?;
-                }
-                let (stats, active_mask) =
-                    analyze_stereo_with_activity(&audio, Some(&mix_rms), SAMPLE_RATE);
-                let peaks_960 = Some(compute_peaks_planar_bytes(&audio, 960));
-                let contains = if tag && stats.present {
-                    self.detect_in_stem_with_mask(
-                        &audio,
-                        id,
-                        options.mode,
-                        &active_mask,
-                        progress,
-                    )?
-                } else {
-                    Vec::new()
+            remainder,
+            out_dir,
+            sync,
+            &mix_rms,
+            &mut |pass_idx, pass, run_pass| {
+                tracker.begin(downloads + pass_idx)?;
+                let entry = self.store.manifest().get(pass.model_id)?.clone();
+                self.load_separator(&mut slot, pass.model_id)?;
+                let Some(loaded) = slot.as_mut() else {
+                    return Err(Error::internal("separator slot empty"));
                 };
-                if id == remainder {
-                    tracker.begin(analyze_step + 1)?;
+                let mut wanted = Vec::with_capacity(pass.stems.len());
+                for stem in pass.stems {
+                    wanted.push(entry.source_index(stem.as_str()).ok_or_else(|| {
+                        Error::internal(format!("{} has no source {}", entry.id, stem.as_str()))
+                    })?);
                 }
-                let path = out_dir.join(format!("{}.wav", id.as_str()));
-                if sync {
-                    write_wav_f32(&path, &audio, SAMPLE_RATE)?;
-                } else {
-                    write_wav_f32_nosync(&path, &audio, SAMPLE_RATE)?;
-                }
-                results.push(StemResult {
-                    id,
-                    path,
-                    stats,
-                    contains,
-                    peaks_960,
+                let stride = entry.stride_samples;
+                let total = count_segments(len, stride, 0).max(1);
+                // Mel-Band RoFormer holds ~3.6 GiB on CPU and only costs ~0.4 s
+                // to reload, so release it after every pass (including cancelled
+                // or failed runs).
+                let drop_after = duration_sec > 300.0 || entry.kind == ModelKind::MelbandRoformer;
+                let res = tracker.update(0.03).and_then(|()| {
+                    run_pass(loaded.model.as_mut(), stride, &wanted, &mut |done, _| {
+                        tracker.update(0.03 + 0.97 * done as f64 / total as f64)
+                    })
                 });
+                if drop_after || res.is_err() {
+                    *slot = None;
+                }
+                res?;
+                model_ids.push(entry.id);
                 Ok(())
             },
         )?;
+
+        // Stage 3: post-split instrument tagging, opening one finished stem
+        // WAV via MappedWav at a time and dropping it before moving on.
+        // Keep `slot` held through tagging (strict `separator -> tagger` lock
+        // order) so no concurrent `split_to_disk` call can overwrite `output_dir`
+        // while we read back the freshly written stems.
+        tracker.begin(analyze_step)?;
+        let present_count = staged.iter().filter(|s| tag && s.stats.present).count();
+        let mut tagged_done = 0usize;
+        let mut results: Vec<StemResult> = Vec::with_capacity(staged.len());
+        for s in staged {
+            check_cancelled(progress)?;
+            let contains = if tag && s.stats.present {
+                let mapped = MappedWav::open(&s.path)?;
+                mapped.advise_sequential();
+                let dets = self.detect_in_mapped_stem(
+                    &mapped,
+                    s.id,
+                    options.mode,
+                    &s.active_mask,
+                    progress,
+                )?;
+                drop(mapped);
+                tagged_done += 1;
+                if present_count > 0 {
+                    tracker.update(tagged_done as f64 / present_count as f64)?;
+                }
+                dets
+            } else {
+                Vec::new()
+            };
+            results.push(StemResult {
+                id: s.id,
+                path: s.path,
+                stats: s.stats,
+                contains,
+                peaks_960: Some(s.peaks_960),
+            });
+        }
+        drop(slot);
+
+        tracker.begin(analyze_step + 1)?;
         tracker.update(1.0)?;
         // Lane order.
         results.sort_by_key(|r| options.mode.stems().iter().position(|s| *s == r.id));
@@ -1372,6 +1491,250 @@ impl Engine {
     pub fn analyze(&self, stem: &Stereo, mix: Option<&Stereo>) -> StemStats {
         analyze_stereo(stem, mix, SAMPLE_RATE)
     }
+}
+
+/// Returns true when the 10 s 32 kHz tagger window starting at `start` overlaps
+/// at least one active 100 ms frame in `active_mask` (or when no mask is given).
+fn window_active_in_mask(start: usize, active_mask: Option<&[bool]>) -> bool {
+    // 100 ms at 32 kHz = 3,200 samples (exact integer ratio to 4,410 @ 44.1 kHz).
+    const MASK_STEP_32K: usize = TAGGER_SAMPLE_RATE as usize / 10;
+    match active_mask {
+        None | Some([]) => true,
+        Some(mask) => {
+            let first = start / MASK_STEP_32K;
+            let last = (start + crate::tagger::WINDOW)
+                .div_ceil(MASK_STEP_32K)
+                .min(mask.len());
+            first < last && mask[first..last].iter().any(|&a| a)
+        }
+    }
+}
+
+/// Memory-mapped intermediate residual WAV with RAII cleanup.
+///
+/// Field declaration order matters: Rust drops fields top-to-bottom, so
+/// `mapped` is always unmapped BEFORE `_temp` removes the scratch file
+/// (required on Windows, where deleting a mapped file fails).
+struct MappedScratchWav {
+    mapped: MappedWav,
+    _temp: TempFile,
+}
+
+struct StagedStem {
+    id: StemId,
+    path: PathBuf,
+    stats: StemStats,
+    active_mask: Vec<bool>,
+    peaks_960: Vec<u8>,
+}
+
+struct StreamingStemWriter<'a> {
+    id: StemId,
+    path: PathBuf,
+    writer: WavWriter,
+    analyzer: StreamingStemAnalyzer<'a>,
+    peaks: StreamingPeaks,
+}
+
+impl<'a> StreamingStemWriter<'a> {
+    fn create(id: StemId, out_dir: &Path, frames: usize, mix_rms: &'a [f32]) -> Result<Self> {
+        let path = out_dir.join(format!("{}.wav", id.as_str()));
+        let writer = WavWriter::create(&path, SAMPLE_RATE)?;
+        Ok(Self {
+            id,
+            path,
+            writer,
+            analyzer: StreamingStemAnalyzer::new(frames, SAMPLE_RATE, Some(mix_rms)),
+            peaks: StreamingPeaks::new(frames, 960),
+        })
+    }
+
+    fn push(&mut self, left: &[f32], right: &[f32]) -> Result<()> {
+        self.writer.write_planar(left, right)?;
+        self.analyzer.push(left, right);
+        self.peaks.push(left, right);
+        Ok(())
+    }
+
+    fn finish(self, sync: bool) -> Result<StagedStem> {
+        if sync {
+            self.writer.finish()?;
+        } else {
+            self.writer.finish_nosync()?;
+        }
+        let (stats, active_mask) = self.analyzer.finish();
+        let peaks_960 = self.peaks.finish_bytes();
+        Ok(StagedStem {
+            id: self.id,
+            path: self.path,
+            stats,
+            active_mask,
+            peaks_960,
+        })
+    }
+}
+
+enum ResidualTarget<'a> {
+    Scratch(WavWriter),
+    Final(Box<StreamingStemWriter<'a>>),
+}
+
+struct PassDiskSink<'a> {
+    stems: Vec<StreamingStemWriter<'a>>,
+    residual_base: TrackSource<'a>,
+    residual_target: ResidualTarget<'a>,
+    res_l: Vec<f32>,
+    res_r: Vec<f32>,
+}
+
+impl FrameSink for PassDiskSink<'_> {
+    fn write_frames(&mut self, start: usize, stems: &[(&[f32], &[f32])]) -> Result<()> {
+        debug_assert!(!stems.is_empty(), "separation pass must request >= 1 stem");
+        let block_len = stems.first().map_or(0, |(l, _)| l.len());
+        self.res_l.resize(block_len, 0.0);
+        self.res_r.resize(block_len, 0.0);
+        // Subtract in exact `pass.stems` order from the incoming residual base
+        // (kept strictly separate from the model input so `PassInput::Mix` on a
+        // later pass still preserves exact mix conservation).
+        self.residual_base
+            .copy_raw(start, &mut self.res_l, &mut self.res_r);
+
+        for (sw, &(l, r)) in self.stems.iter_mut().zip(stems) {
+            sw.push(l, r)?;
+            for (rl, &sl) in self.res_l.iter_mut().zip(l) {
+                *rl -= sl;
+            }
+            for (rr, &sr) in self.res_r.iter_mut().zip(r) {
+                *rr -= sr;
+            }
+        }
+
+        match &mut self.residual_target {
+            ResidualTarget::Scratch(w) => w.write_planar(&self.res_l, &self.res_r)?,
+            ResidualTarget::Final(rem) => rem.push(&self.res_l, &self.res_r)?,
+        }
+        Ok(())
+    }
+}
+
+type RunStreamingPassFn<'a> = &'a mut dyn FnMut(
+    &mut dyn SegmentModel,
+    usize,
+    &[usize],
+    &mut dyn FnMut(usize, usize) -> Result<()>,
+) -> Result<()>;
+
+/// Executes every pass in `plan` in streaming mode (`O(segment_len)` heap RAM),
+/// writing each stem WAV + computing exact stats/peaks incrementally and passing
+/// intermediate residuals between passes via RAII-guarded scratch WAVs.
+fn run_streaming_plan_to_dir(
+    mix: TrackSource<'_>,
+    plan: &[Pass],
+    remainder: StemId,
+    out_dir: &Path,
+    sync: bool,
+    mix_rms: &[f32],
+    execute_pass: &mut dyn FnMut(usize, &Pass, RunStreamingPassFn<'_>) -> Result<()>,
+) -> Result<Vec<StagedStem>> {
+    let len = mix.len();
+    if plan.is_empty() {
+        let mut rem = StreamingStemWriter::create(remainder, out_dir, len, mix_rms)?;
+        let mut buf_l = vec![0.0f32; 65_536.min(len)];
+        let mut buf_r = vec![0.0f32; 65_536.min(len)];
+        let mut pos = 0usize;
+        while pos < len {
+            let take = buf_l.len().min(len - pos);
+            mix.copy_raw(pos, &mut buf_l[..take], &mut buf_r[..take]);
+            rem.push(&buf_l[..take], &buf_r[..take])?;
+            pos += take;
+        }
+        return Ok(vec![rem.finish(sync)?]);
+    }
+
+    let mut staged: Vec<StagedStem> =
+        Vec::with_capacity(plan.iter().map(|p| p.stems.len()).sum::<usize>() + 1);
+    let mut prev_scratch: Option<MappedScratchWav> = None;
+
+    for (i, pass) in plan.iter().enumerate() {
+        debug_assert!(!pass.stems.is_empty(), "plan pass has no stems");
+        let is_last = i + 1 == plan.len();
+        let mut stem_writers = Vec::with_capacity(pass.stems.len());
+        for &stem_id in pass.stems {
+            stem_writers.push(StreamingStemWriter::create(stem_id, out_dir, len, mix_rms)?);
+        }
+        let residual_target = if is_last {
+            ResidualTarget::Final(Box::new(StreamingStemWriter::create(
+                remainder, out_dir, len, mix_rms,
+            )?))
+        } else {
+            let scratch_hint = out_dir.join(format!(".residual-p{i}.wav"));
+            ResidualTarget::Scratch(WavWriter::create(&scratch_hint, SAMPLE_RATE)?)
+        };
+
+        let next_scratch = {
+            let mix_ref = match &mix {
+                TrackSource::Planar(s) => TrackSource::Planar(s),
+                TrackSource::Mapped(m) => TrackSource::Mapped(m),
+            };
+            let residual_base = match prev_scratch.as_ref() {
+                Some(sc) => TrackSource::Mapped(&sc.mapped),
+                None => match &mix {
+                    TrackSource::Planar(s) => TrackSource::Planar(s),
+                    TrackSource::Mapped(m) => TrackSource::Mapped(m),
+                },
+            };
+            let model_src = match (pass.input, prev_scratch.as_ref()) {
+                (PassInput::Mix, _) => mix_ref,
+                (PassInput::Residual, Some(sc)) => TrackSource::Mapped(&sc.mapped),
+                (PassInput::Residual, None) => mix_ref,
+            };
+            let mut sink = PassDiskSink {
+                stems: stem_writers,
+                residual_base,
+                residual_target,
+                res_l: Vec::new(),
+                res_r: Vec::new(),
+            };
+
+            let mut runner = |model: &mut dyn SegmentModel,
+                              stride: usize,
+                              wanted: &[usize],
+                              on_seg: &mut dyn FnMut(usize, usize) -> Result<()>|
+             -> Result<()> {
+                let src = match &model_src {
+                    TrackSource::Planar(s) => TrackSource::Planar(s),
+                    TrackSource::Mapped(m) => TrackSource::Mapped(m),
+                };
+                separate_track_streaming(model, src, stride, wanted, 0, &mut sink, on_seg)
+            };
+            execute_pass(i, pass, &mut runner)?;
+
+            for sw in sink.stems {
+                staged.push(sw.finish(sync)?);
+            }
+            match sink.residual_target {
+                ResidualTarget::Scratch(w) => {
+                    let temp = w.finish_as_temp()?;
+                    let mapped = MappedWav::open(temp.path())?;
+                    mapped.advise_sequential();
+                    Some(MappedScratchWav {
+                        mapped,
+                        _temp: temp,
+                    })
+                }
+                ResidualTarget::Final(rem) => {
+                    staged.push(rem.finish(sync)?);
+                    None
+                }
+            }
+        };
+
+        // Drop the previous pass's scratch map & unlink its file immediately.
+        prev_scratch = next_scratch;
+    }
+
+    drop(prev_scratch);
+    Ok(staged)
 }
 
 /// Waveform overview of a working file, straight from a memory map.
@@ -1394,7 +1757,7 @@ pub fn export_file(
 ) -> Result<()> {
     check_cancelled(progress)?;
     let wav = MappedWav::open(src)?;
-    if format == ExportFormat::Wav32f {
+    if format == ExportFormat::Wav32f && wav.is_f32() {
         let ch = wav.channels();
         if ch == 0 || ch > 2 {
             return Err(Error::new(
@@ -1411,8 +1774,7 @@ pub fn export_file(
         // Release the mapping before copying/cloning so Windows never sees a
         // conflicting open handle and macOS APFS can clonefile in <1 ms.
         drop(wav);
-        return crate::wav::copy_file_atomic(src, dst)
-            .map_err(|e| Error::from_write(&e, dst));
+        return crate::wav::copy_file_atomic(src, dst).map_err(|e| Error::from_write(&e, dst));
     }
     wav.advise_sequential();
     export_audio(
@@ -1750,6 +2112,7 @@ mod tests {
 
     #[test]
     fn file_helpers_work_on_working_files() {
+        use crate::wav::write_wav_f32;
         let dir = TempDir::new("engine-files");
         let a = dir.path().join("a.wav");
         let b = dir.path().join("b.wav");
@@ -1805,5 +2168,314 @@ mod tests {
         // Once idle, remove_model deletes the file cleanly.
         e.remove_model(PREVIEW_MODEL).unwrap();
         assert!(!file_path.exists());
+    }
+
+    #[test]
+    fn streaming_plan_to_dir_matches_in_memory_bit_exact() {
+        use crate::analyze::analyze_stereo_with_activity;
+        use crate::peaks::compute_peaks_planar_bytes;
+        use crate::separate::chunk::testing::GainModel;
+        use crate::separate::pipeline::{GuitarPianoSource, passes_with};
+        use crate::wav::{read_wav_stereo, write_wav_f32};
+
+        let make_mix = |frames: usize| -> Stereo {
+            let mut l = Vec::with_capacity(frames);
+            let mut r = Vec::with_capacity(frames);
+            for i in 0..frames {
+                // Includes >1.0 headroom spikes to ensure float32 preservation.
+                let s = if i % 199 == 0 {
+                    1.35
+                } else {
+                    0.6 * (i as f32 * 0.041).sin()
+                };
+                l.push(s);
+                r.push(-s * 0.7 + 0.05 * (i as f32 * 0.017).cos());
+            }
+            Stereo::from_channels(l, r)
+        };
+
+        let gains_for = |pass: &Pass| -> Vec<f32> {
+            pass.stems
+                .iter()
+                .enumerate()
+                .map(|(k, _)| 0.18 + 0.07 * k as f32)
+                .collect()
+        };
+
+        let plans = [
+            (
+                SplitMode::Vocals,
+                Quality::Fast,
+                GuitarPianoSource::Residual,
+            ),
+            (SplitMode::Band, Quality::Fast, GuitarPianoSource::Residual),
+            (SplitMode::All, Quality::Fast, GuitarPianoSource::Residual),
+            (
+                SplitMode::Band,
+                Quality::Studio,
+                GuitarPianoSource::Residual,
+            ),
+            (SplitMode::All, Quality::Best, GuitarPianoSource::Residual),
+            (SplitMode::All, Quality::Studio, GuitarPianoSource::Residual),
+            // Ensures PassInput::Mix on Pass 1 still subtracts from incoming residual.
+            (SplitMode::All, Quality::Best, GuitarPianoSource::Mix),
+        ];
+
+        for (mode, quality, gp_src) in plans {
+            let plan = passes_with(SplitOptions { mode, quality }, gp_src);
+            let remainder = remainder_stem(mode);
+            for frames in [0usize, 100, 12_000] {
+                let mix = make_mix(frames);
+                let mix_rms = precompute_mix_rms(&mix, SAMPLE_RATE);
+
+                // Buffered in-memory reference matching run_passes_source semantics.
+                let mut ref_stems: Vec<(StemId, Stereo)> = Vec::new();
+                let mut residual = mix.clone();
+                for pass in &plan {
+                    let wanted: Vec<usize> = (0..pass.stems.len()).collect();
+                    let mut model = GainModel {
+                        n: 64,
+                        gains: gains_for(pass),
+                        calls: 0,
+                        seen_nonzero: vec![],
+                    };
+                    let src = match pass.input {
+                        PassInput::Mix => &mix,
+                        PassInput::Residual => &residual,
+                    };
+                    let produced = separate_track_source(
+                        &mut model,
+                        TrackSource::Planar(src),
+                        48,
+                        &wanted,
+                        0,
+                        &mut |_, _| Ok(()),
+                    )
+                    .unwrap();
+                    for (&id, audio) in pass.stems.iter().zip(produced) {
+                        residual.subtract(&audio);
+                        ref_stems.push((id, audio));
+                    }
+                }
+                ref_stems.push((remainder, residual));
+
+                // Streaming disk execution from MappedWav.
+                let dir = TempDir::new("engine-stream-parity");
+                let mix_path = dir.path().join("mix.wav");
+                write_wav_f32(&mix_path, &mix, SAMPLE_RATE).unwrap();
+                let mapped_mix = MappedWav::open(&mix_path).unwrap();
+                let out_dir = dir.path().join("out");
+                std::fs::create_dir_all(&out_dir).unwrap();
+
+                let staged = run_streaming_plan_to_dir(
+                    TrackSource::Mapped(&mapped_mix),
+                    &plan,
+                    remainder,
+                    &out_dir,
+                    false,
+                    &mix_rms,
+                    &mut |_idx, pass, run_pass| {
+                        let wanted: Vec<usize> = (0..pass.stems.len()).collect();
+                        let mut model = GainModel {
+                            n: 64,
+                            gains: gains_for(pass),
+                            calls: 0,
+                            seen_nonzero: vec![],
+                        };
+                        run_pass(&mut model, 48, &wanted, &mut |_, _| Ok(()))
+                    },
+                )
+                .unwrap();
+
+                // Verify zero leftover scratch/temp files in out_dir.
+                let mut files: Vec<String> = std::fs::read_dir(&out_dir)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                files.sort();
+                assert_eq!(
+                    files.len(),
+                    ref_stems.len(),
+                    "unexpected scratch files in out_dir: {files:?}"
+                );
+
+                // Bit-exact comparison of WAV audio, StemStats, active_mask, and peaks_960.
+                for (id, ref_audio) in &ref_stems {
+                    let st = staged
+                        .iter()
+                        .find(|s| s.id == *id)
+                        .expect("missing staged stem");
+                    let (disk_audio, rate) = read_wav_stereo(&st.path, u64::MAX).unwrap();
+                    assert_eq!(rate, SAMPLE_RATE);
+                    assert_eq!(
+                        disk_audio
+                            .left
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>(),
+                        ref_audio
+                            .left
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>(),
+                        "left bits mismatch mode={mode:?} quality={quality:?} gp={gp_src:?} frames={frames} stem={id:?}"
+                    );
+                    assert_eq!(
+                        disk_audio
+                            .right
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>(),
+                        ref_audio
+                            .right
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>(),
+                        "right bits mismatch mode={mode:?} quality={quality:?} gp={gp_src:?} frames={frames} stem={id:?}"
+                    );
+                    let (want_stats, want_mask) =
+                        analyze_stereo_with_activity(ref_audio, Some(&mix_rms), SAMPLE_RATE);
+                    let want_peaks = compute_peaks_planar_bytes(ref_audio, 960);
+                    assert_eq!(st.stats, want_stats);
+                    assert_eq!(st.active_mask, want_mask);
+                    assert_eq!(st.peaks_960, want_peaks);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn export_file_converts_pcm_wav_to_wav32f_instead_of_raw_copy() {
+        use crate::wav::{SampleFormat, read_wav};
+
+        let dir = TempDir::new("engine-export-pcm-to-32f");
+        let pcm16 = dir.path().join("in16.wav");
+        let samples = vec![0.5f32, -0.5, 0.25, -0.25, 0.0, 0.0];
+        export_audio(
+            &samples,
+            2,
+            SAMPLE_RATE,
+            ExportFormat::Wav16,
+            &pcm16,
+            &crate::progress::NoProgress,
+        )
+        .unwrap();
+        let out32 = dir.path().join("out32f.wav");
+        export_file(
+            &pcm16,
+            ExportFormat::Wav32f,
+            &out32,
+            &crate::progress::NoProgress,
+        )
+        .unwrap();
+        let back = read_wav(&out32, u64::MAX).unwrap();
+        assert_eq!(back.spec.format, SampleFormat::F32);
+        assert_eq!(back.spec.frames, 3);
+        for (a, b) in back.samples.iter().zip(&samples) {
+            assert!((a - b).abs() < 1e-3, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn streaming_plan_cancellation_cleans_up_all_scratch_and_partial_files() {
+        use crate::separate::chunk::testing::GainModel;
+
+        let plan = passes(SplitOptions {
+            mode: SplitMode::All,
+            quality: Quality::Studio,
+        });
+        assert_eq!(
+            plan.len(),
+            3,
+            "Studio+All exercises 3 passes and 2 scratch residuals"
+        );
+        let remainder = remainder_stem(SplitMode::All);
+        let frames = 2_000usize;
+        let mix = Stereo::from_channels(
+            (0..frames).map(|i| 0.4 * (i as f32 * 0.03).sin()).collect(),
+            (0..frames).map(|i| 0.4 * (i as f32 * 0.05).cos()).collect(),
+        );
+        let mix_rms = precompute_mix_rms(&mix, SAMPLE_RATE);
+
+        // Cancel mid-way through Pass 1 (while Pass 0's MappedScratchWav is
+        // live and Pass 1's stem/residual WavWriters have open `.part` files).
+        let dir = TempDir::new("engine-stream-cancel");
+        let out_dir = dir.path().join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let err = run_streaming_plan_to_dir(
+            TrackSource::Planar(&mix),
+            &plan,
+            remainder,
+            &out_dir,
+            false,
+            &mix_rms,
+            &mut |idx, pass, run_pass| {
+                let wanted: Vec<usize> = (0..pass.stems.len()).collect();
+                let mut model = GainModel {
+                    n: 64,
+                    gains: vec![0.25; pass.stems.len()],
+                    calls: 0,
+                    seen_nonzero: vec![],
+                };
+                run_pass(&mut model, 48, &wanted, &mut |done, _| {
+                    if idx == 1 && done == 3 {
+                        Err(Error::cancelled())
+                    } else {
+                        Ok(())
+                    }
+                })
+            },
+        )
+        .err()
+        .expect("mid-pass cancellation must fail");
+        assert!(err.is_cancelled());
+
+        // Pass 0's committed `vocals.wav` may exist, but ZERO `.part` or
+        // `.residual-*` temp files may remain in `out_dir`.
+        let leftover: Vec<String> = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".part") || name.starts_with(".residual"))
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "leaked scratch/partial files after cancellation: {leftover:?}"
+        );
+
+        // Also exercise Planar and Mapped mono sources through streaming plan.
+        let mono_path = dir.path().join("mono.wav");
+        let mut mw = WavWriter::create_with_channels(&mono_path, SAMPLE_RATE, 1).unwrap();
+        mw.write_interleaved(&mix.left).unwrap();
+        mw.finish_nosync().unwrap();
+        let mapped_mono = MappedWav::open(&mono_path).unwrap();
+        let mono_rms = precompute_mix_rms_interleaved(mapped_mono.samples(), 1, SAMPLE_RATE);
+        let mono_out = dir.path().join("mono-out");
+        std::fs::create_dir_all(&mono_out).unwrap();
+        let staged = run_streaming_plan_to_dir(
+            TrackSource::Mapped(&mapped_mono),
+            &plan,
+            remainder,
+            &mono_out,
+            false,
+            &mono_rms,
+            &mut |_idx, pass, run_pass| {
+                let wanted: Vec<usize> = (0..pass.stems.len()).collect();
+                let mut model = GainModel {
+                    n: 64,
+                    gains: vec![0.2; pass.stems.len()],
+                    calls: 0,
+                    seen_nonzero: vec![],
+                };
+                run_pass(&mut model, 48, &wanted, &mut |_, _| Ok(()))
+            },
+        )
+        .unwrap();
+        assert_eq!(staged.len(), 6);
+        let mono_leftover: Vec<String> = std::fs::read_dir(&mono_out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".part") || name.starts_with(".residual"))
+            .collect();
+        assert!(mono_leftover.is_empty(), "{mono_leftover:?}");
     }
 }

@@ -151,9 +151,7 @@ impl CoreEngine {
                         st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
                         continue;
                     }
-                    let elapsed = st
-                        .last_finished
-                        .map_or(IDLE_UNLOAD_AFTER, |t| t.elapsed());
+                    let elapsed = st.last_finished.map_or(IDLE_UNLOAD_AFTER, |t| t.elapsed());
                     if elapsed >= IDLE_UNLOAD_AFTER {
                         st.models_loaded = false;
                         st.last_finished = None;
@@ -188,7 +186,11 @@ impl CoreEngine {
         }
     }
 
-    fn acquire_inference(&self, is_split: bool, cancel: &CancelToken) -> EngineResult<InferenceGuard> {
+    fn acquire_inference(
+        &self,
+        is_split: bool,
+        cancel: &CancelToken,
+    ) -> EngineResult<InferenceGuard> {
         let (mtx, cv) = &*self.inference_sync;
         let mut st = lock(mtx);
         if is_split {

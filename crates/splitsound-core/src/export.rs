@@ -259,8 +259,11 @@ impl flacenc::source::Source for FlacSource<'_> {
         let want = block_size * self.channels;
         let end = (self.pos + want).min(self.samples.len());
         self.scratch.clear();
-        self.scratch
-            .extend(self.samples[self.pos..end].iter().map(|&s| sample_to_i24(s)));
+        self.scratch.extend(
+            self.samples[self.pos..end]
+                .iter()
+                .map(|&s| sample_to_i24(s)),
+        );
         dest.fill_interleaved(&self.scratch)?;
         self.pos = end;
         Ok(self.scratch.len() / self.channels)

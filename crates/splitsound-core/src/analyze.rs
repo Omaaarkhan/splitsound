@@ -237,7 +237,8 @@ pub fn analyze_stem(
     let frames = stem.len() / channels;
     let stem_window = |s: usize, e: usize| slice_window(&stem[s * channels..e * channels]);
     let mix = mix.filter(|m| m.len() >= frames * channels);
-    let mix_rms = mix.map(|m| precompute_mix_rms_interleaved(&m[..frames * channels], channels, sample_rate));
+    let mix_rms =
+        mix.map(|m| precompute_mix_rms_interleaved(&m[..frames * channels], channels, sample_rate));
     analyze_core(
         frames,
         channels,
@@ -287,6 +288,209 @@ pub fn analyze_stereo_with_mix_rms(
         (l + r, lp.max(rp))
     };
     analyze_core(frames, 2, sample_rate, &stem_window, mix_rms, None)
+}
+
+/// Incremental planar stereo analyzer producing bit-exact [`StemStats`] and
+/// per-100 ms active-window masks while holding only O(1) sample memory.
+///
+/// Tracks shorter than [`ACTIVITY_BINS`] frames buffer into a tiny (<2 KiB)
+/// scratch stereo pair and delegate to [`analyze_stereo_with_activity`] so
+/// repeated sub-frame envelope bins match identically.
+pub struct StreamingStemAnalyzer<'a> {
+    frames: usize,
+    sample_rate: u32,
+    mix_rms: Option<&'a [f32]>,
+    window: usize,
+    floor: f32,
+    rel: f32,
+    tiny: Option<(Vec<f32>, Vec<f32>)>,
+    pos: usize,
+    w_start: usize,
+    w_end: usize,
+    w_sq: f64,
+    windows: usize,
+    active: usize,
+    active_mask: Vec<bool>,
+    b_idx: usize,
+    b_start: usize,
+    b_end: usize,
+    b_sq: f64,
+    activity: Vec<f32>,
+    total_sq: f64,
+    peak: f32,
+    seg_l_sq: f64,
+    seg_r_sq: f64,
+    seg_peak: f32,
+}
+
+impl<'a> StreamingStemAnalyzer<'a> {
+    #[inline]
+    fn bin_bounds(frames: usize, b: usize) -> (usize, usize) {
+        let s = ((b as u128 * frames as u128 / ACTIVITY_BINS as u128) as usize).min(frames - 1);
+        let mut e = ((b as u128 + 1) * frames as u128 / ACTIVITY_BINS as u128) as usize;
+        if e <= s {
+            e = s + 1;
+        }
+        (s, e)
+    }
+
+    /// Creates a streaming analyzer for a planar stereo stem of `frames` frames.
+    pub fn new(frames: usize, sample_rate: u32, mix_rms: Option<&'a [f32]>) -> Self {
+        let window = activity_window_frames(sample_rate);
+        if frames < ACTIVITY_BINS {
+            return StreamingStemAnalyzer {
+                frames,
+                sample_rate,
+                mix_rms,
+                window,
+                floor: crate::audio::db_to_gain(ACTIVE_FLOOR_DB),
+                rel: crate::audio::db_to_gain(-ACTIVE_BELOW_MIX_DB),
+                tiny: Some((Vec::with_capacity(frames), Vec::with_capacity(frames))),
+                pos: 0,
+                w_start: 0,
+                w_end: 0,
+                w_sq: 0.0,
+                windows: 0,
+                active: 0,
+                active_mask: Vec::new(),
+                b_idx: 0,
+                b_start: 0,
+                b_end: 0,
+                b_sq: 0.0,
+                activity: vec![0.0; ACTIVITY_BINS],
+                total_sq: 0.0,
+                peak: 0.0,
+                seg_l_sq: 0.0,
+                seg_r_sq: 0.0,
+                seg_peak: 0.0,
+            };
+        }
+        let (b_start, b_end) = Self::bin_bounds(frames, 0);
+        StreamingStemAnalyzer {
+            frames,
+            sample_rate,
+            mix_rms,
+            window,
+            floor: crate::audio::db_to_gain(ACTIVE_FLOOR_DB),
+            rel: crate::audio::db_to_gain(-ACTIVE_BELOW_MIX_DB),
+            tiny: None,
+            pos: 0,
+            w_start: 0,
+            w_end: window.min(frames),
+            w_sq: 0.0,
+            windows: 0,
+            active: 0,
+            active_mask: Vec::with_capacity(frames.div_ceil(window)),
+            b_idx: 0,
+            b_start,
+            b_end,
+            b_sq: 0.0,
+            activity: vec![0.0; ACTIVITY_BINS],
+            total_sq: 0.0,
+            peak: 0.0,
+            seg_l_sq: 0.0,
+            seg_r_sq: 0.0,
+            seg_peak: 0.0,
+        }
+    }
+
+    /// Feeds the next contiguous planar stereo slice.
+    pub fn push(&mut self, left: &[f32], right: &[f32]) {
+        let n = left.len().min(right.len());
+        if let Some((tl, tr)) = self.tiny.as_mut() {
+            let take = n.min(self.frames.saturating_sub(tl.len()));
+            tl.extend_from_slice(&left[..take]);
+            tr.extend_from_slice(&right[..take]);
+            self.pos = tl.len();
+            return;
+        }
+        let rms_of = |sum_sq: f64, count: usize| (sum_sq / count.max(1) as f64).sqrt() as f32;
+        let mut off = 0usize;
+        while off < n && self.pos < self.frames {
+            let next = self.w_end.min(self.b_end);
+            let take = (next - self.pos).min(n - off);
+            // Accumulate left and right square sums separately across push
+            // boundaries and combine once at `next = min(w_end, b_end)` to
+            // match `analyze_stereo_with_activity` bit-for-bit.
+            for &v in &left[off..off + take] {
+                self.seg_l_sq += f64::from(v) * f64::from(v);
+                self.seg_peak = self.seg_peak.max(v.abs());
+            }
+            for &v in &right[off..off + take] {
+                self.seg_r_sq += f64::from(v) * f64::from(v);
+                self.seg_peak = self.seg_peak.max(v.abs());
+            }
+            off += take;
+            self.pos += take;
+
+            if self.pos == next {
+                let seg_sq = self.seg_l_sq + self.seg_r_sq;
+                self.total_sq += seg_sq;
+                self.peak = self.peak.max(self.seg_peak);
+                self.w_sq += seg_sq;
+                self.b_sq += seg_sq;
+                self.seg_l_sq = 0.0;
+                self.seg_r_sq = 0.0;
+                self.seg_peak = 0.0;
+
+                if self.pos == self.w_end {
+                    let w = rms_of(self.w_sq, (self.w_end - self.w_start) * 2);
+                    let mut is_active = w > self.floor;
+                    if is_active && let Some(mix_vals) = self.mix_rms {
+                        let m = mix_vals.get(self.windows).copied().unwrap_or(0.0);
+                        is_active = w > m * self.rel;
+                    }
+                    self.windows += 1;
+                    if is_active {
+                        self.active += 1;
+                    }
+                    self.active_mask.push(is_active);
+                    self.w_start = self.w_end;
+                    self.w_end = (self.w_start + self.window).min(self.frames);
+                    self.w_sq = 0.0;
+                }
+
+                if self.b_idx < ACTIVITY_BINS && self.pos == self.b_end {
+                    let db = crate::audio::amplitude_to_db(rms_of(
+                        self.b_sq,
+                        (self.b_end - self.b_start) * 2,
+                    ));
+                    self.activity[self.b_idx] =
+                        ((db - ENVELOPE_FLOOR_DB) / -ENVELOPE_FLOOR_DB).clamp(0.0, 1.0);
+                    self.b_idx += 1;
+                    self.b_sq = 0.0;
+                    if self.b_idx < ACTIVITY_BINS {
+                        (self.b_start, self.b_end) = Self::bin_bounds(self.frames, self.b_idx);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Completes analysis and returns `(StemStats, active_mask)`.
+    pub fn finish(self) -> (StemStats, Vec<bool>) {
+        debug_assert_eq!(self.pos, self.frames, "streaming analyzer finished short");
+        if let Some((tl, tr)) = self.tiny {
+            let stereo = crate::audio::Stereo::from_channels(tl, tr);
+            return analyze_stereo_with_activity(&stereo, self.mix_rms, self.sample_rate);
+        }
+        let rms_of = |sum_sq: f64, count: usize| (sum_sq / count.max(1) as f64).sqrt() as f32;
+        let active_fraction = self.active as f32 / self.windows.max(1) as f32;
+        let active_sec = self.active as f32 * self.window as f32 / self.sample_rate.max(1) as f32;
+        let rms_db = crate::audio::amplitude_to_db(rms_of(self.total_sq, self.frames * 2));
+        let present = rms_db > PRESENT_MIN_RMS_DB
+            && (active_fraction >= PRESENT_MIN_ACTIVE || active_sec >= PRESENT_MIN_ACTIVE_SEC);
+        (
+            StemStats {
+                present,
+                active_fraction,
+                peak_db: crate::audio::amplitude_to_db(self.peak),
+                rms_db,
+                activity: self.activity,
+            },
+            self.active_mask,
+        )
+    }
 }
 
 /// [`analyze_stem`] for planar stereo, without copying anything.
@@ -414,5 +618,50 @@ mod tests {
         assert!(v.get("peakDb").is_some());
         assert!(v.get("rmsDb").is_some());
         assert_eq!(v["activity"].as_array().unwrap().len(), ACTIVITY_BINS);
+    }
+
+    #[test]
+    fn streaming_analyzer_matches_batch_bit_exact() {
+        use crate::audio::Stereo;
+
+        let chunks = [1usize, 7, 13, 251, 4_409, 4_410, 4_411, 7_777];
+        for len in [0usize, 1, 50, 239, 240, 241, 4_410, 4_411, 20_000, 95_000] {
+            let mut left = Vec::with_capacity(len);
+            let mut right = Vec::with_capacity(len);
+            for i in 0..len {
+                let amp = if i < len / 3 {
+                    0.002
+                } else if i < 2 * len / 3 {
+                    0.6
+                } else {
+                    1.25 // headroom above 0 dBFS
+                };
+                left.push(amp * (i as f32 * 0.037).sin());
+                right.push(amp * (i as f32 * 0.071 + 0.5).cos());
+            }
+            let stem = Stereo::from_channels(left, right);
+            let mix = Stereo::from_channels(
+                stem.left.iter().map(|&v| v * 1.4 + 0.01).collect(),
+                stem.right.iter().map(|&v| v * 1.4 - 0.01).collect(),
+            );
+            let mix_rms = precompute_mix_rms(&mix, 44_100);
+
+            for use_mix in [false, true] {
+                let mr = use_mix.then_some(mix_rms.as_slice());
+                let (want_stats, want_mask) = analyze_stereo_with_activity(&stem, mr, 44_100);
+                let mut stream = StreamingStemAnalyzer::new(len, 44_100, mr);
+                let mut pos = 0usize;
+                let mut ci = 0usize;
+                while pos < len {
+                    let take = chunks[ci % chunks.len()].min(len - pos);
+                    stream.push(&stem.left[pos..pos + take], &stem.right[pos..pos + take]);
+                    pos += take;
+                    ci += 1;
+                }
+                let (got_stats, got_mask) = stream.finish();
+                assert_eq!(got_stats, want_stats, "stats len={len} use_mix={use_mix}");
+                assert_eq!(got_mask, want_mask, "mask len={len} use_mix={use_mix}");
+            }
+        }
     }
 }

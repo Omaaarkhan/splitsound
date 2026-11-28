@@ -982,11 +982,8 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         let mask1 = u64::from_ne_bytes([b1; 8]);
         let mut base = 0usize;
         while base + 8 <= haystack.len() && base <= last_start {
-            let word = u64::from_le_bytes(
-                haystack[base..base + 8]
-                    .try_into()
-                    .expect("8-byte slice"),
-            );
+            let word =
+                u64::from_le_bytes(haystack[base..base + 8].try_into().expect("8-byte slice"));
             let x0 = word ^ mask0;
             let m0 = x0.wrapping_sub(LO) & !x0 & HI;
             if m0 != 0 {

@@ -6,9 +6,11 @@
 //! fixed-size stereo segment into one stereo segment per source.
 //!
 //! # Memory
-//! Only the sources the caller asks for are accumulated, each as one stereo
-//! track, plus one mono weight track. Nothing is kept per pass or per
-//! chunk beyond the model's own segment buffers.
+//! For `shifts <= 1` (all production splits), [`separate_track_streaming`]
+//! holds only an `O(segment_len)` sliding window per wanted source plus an
+//! `O(segment_len + stride)` periodic [`WeightScale`], emitting finalized
+//! frames incrementally. For `shifts > 1`, each wanted source is accumulated
+//! into one full-track buffer across shift passes.
 
 use crate::audio::Stereo;
 use crate::error::{Error, Result};
@@ -112,6 +114,10 @@ impl TrackSource<'_> {
         (sum as f32, std as f32)
     }
 
+    pub(crate) fn copy_raw(&self, mix_off: usize, dst_l: &mut [f32], dst_r: &mut [f32]) {
+        self.copy_normalized(mix_off, dst_l, dst_r, 0.0, 1.0);
+    }
+
     fn copy_normalized(
         &self,
         mix_off: usize,
@@ -143,15 +149,19 @@ impl TrackSource<'_> {
                 if m.channels() == 2 {
                     let slice = &samples[mix_off * 2..(mix_off + count) * 2];
                     if identity {
-                        for ((dl, dr), frame) in
-                            dst_l.iter_mut().zip(dst_r.iter_mut()).zip(slice.as_chunks::<2>().0)
+                        for ((dl, dr), frame) in dst_l
+                            .iter_mut()
+                            .zip(dst_r.iter_mut())
+                            .zip(slice.as_chunks::<2>().0)
                         {
                             *dl = frame[0];
                             *dr = frame[1];
                         }
                     } else {
-                        for ((dl, dr), frame) in
-                            dst_l.iter_mut().zip(dst_r.iter_mut()).zip(slice.as_chunks::<2>().0)
+                        for ((dl, dr), frame) in dst_l
+                            .iter_mut()
+                            .zip(dst_r.iter_mut())
+                            .zip(slice.as_chunks::<2>().0)
                         {
                             *dl = (frame[0] - mean) * inv_std;
                             *dr = (frame[1] - mean) * inv_std;
@@ -237,9 +247,10 @@ pub fn shift_amounts(shifts: usize) -> Vec<usize> {
 
 /// Number of model calls [`separate_track`] will make.
 pub fn count_segments(len: usize, stride: usize, shifts: usize) -> usize {
+    let step = stride.max(1);
     shift_amounts(shifts)
         .iter()
-        .map(|d| chunk_offsets(len + d, stride).len())
+        .map(|d| (len + d).div_ceil(step))
         .sum()
 }
 
@@ -308,10 +319,7 @@ impl WeightScale {
             let rest = &mut dst[pos..];
             let rem = (start_idx + pos) % self.stride;
             let first = (self.stride - rem).min(rest.len());
-            for (d, &sc) in rest[..first]
-                .iter_mut()
-                .zip(&self.period[rem..rem + first])
-            {
+            for (d, &sc) in rest[..first].iter_mut().zip(&self.period[rem..rem + first]) {
                 *d = *d * sc + mean;
             }
             for chunk in rest[first..].chunks_mut(self.stride) {
@@ -395,6 +403,300 @@ pub fn separate_track(
     )
 }
 
+/// Receives finalized, denormalized stereo blocks from [`separate_track_streaming`].
+///
+/// Each call delivers absolute frames `[start, start + len)` for all wanted
+/// stems in `wanted` order. Every frame in `0..mix.len()` is delivered once in
+/// ascending order.
+pub(crate) trait FrameSink {
+    fn write_frames(&mut self, start: usize, stems: &[(&[f32], &[f32])]) -> Result<()>;
+}
+
+struct SegmentInputSpec {
+    len: usize,
+    plen: usize,
+    shift: usize,
+    mean: f32,
+    inv_std: f32,
+}
+
+/// Prepares one centered segment input `[start, start + n)` from `mix` with
+/// `shift` prepended zeros, normalized by `(x - mean) * inv_std`.
+fn fill_segment_input(
+    mix: &TrackSource<'_>,
+    spec: &SegmentInputSpec,
+    start: isize,
+    seg_l: &mut [f32],
+    seg_r: &mut [f32],
+) {
+    let n = seg_l.len();
+    let m_first = start - spec.shift as isize;
+    let valid_start = if start < 0 {
+        ((-start) as usize).min(n)
+    } else {
+        0
+    }
+    .max(if m_first < 0 {
+        ((-m_first) as usize).min(n)
+    } else {
+        0
+    });
+    let max_end_plen = if start < spec.plen as isize {
+        ((spec.plen as isize - start) as usize).min(n)
+    } else {
+        0
+    };
+    let max_end_mix = if m_first < spec.len as isize {
+        ((spec.len as isize - m_first) as usize).min(n)
+    } else {
+        0
+    };
+    let valid_end = max_end_plen.min(max_end_mix).max(valid_start);
+    if valid_start > 0 {
+        seg_l[..valid_start].fill(0.0);
+        seg_r[..valid_start].fill(0.0);
+    }
+    if valid_end > valid_start {
+        let mix_off = (m_first + valid_start as isize) as usize;
+        mix.copy_normalized(
+            mix_off,
+            &mut seg_l[valid_start..valid_end],
+            &mut seg_r[valid_start..valid_end],
+            spec.mean,
+            spec.inv_std,
+        );
+    }
+    if valid_end < n {
+        seg_l[valid_end..].fill(0.0);
+        seg_r[valid_end..].fill(0.0);
+    }
+}
+
+/// Separates `mix` and streams finalized frames into `sink`.
+///
+/// When `shifts <= 1` (all production splits), output memory is bounded to
+/// `O(segment_len)` per wanted stem regardless of track length: each chunk
+/// accumulates into a sliding `n`-frame window and immediately finalizes,
+/// denormalizes, and emits `[o, min(o + stride, len))` before advancing.
+/// Results are bit-exact to full-track accumulation. When `shifts > 1`, falls
+/// back to full-track accumulation across shift passes and emits once.
+pub(crate) fn separate_track_streaming(
+    model: &mut dyn SegmentModel,
+    mix: TrackSource<'_>,
+    stride: usize,
+    wanted: &[usize],
+    shifts: usize,
+    sink: &mut dyn FrameSink,
+    on_segment: &mut dyn FnMut(usize, usize) -> Result<()>,
+) -> Result<()> {
+    let n = model.segment_len();
+    let len = mix.len();
+    if n == 0 || !n.is_multiple_of(2) || stride == 0 || stride > n {
+        return Err(Error::internal("separate: bad segment or stride"));
+    }
+    mix.validate()?;
+    if wanted.iter().any(|s| *s >= model.num_sources()) {
+        return Err(Error::internal("separate: source index out of range"));
+    }
+    if len == 0 {
+        return Ok(());
+    }
+
+    // 1.1 Track normalisation: mean and unbiased std of the mono fold-down.
+    let (mean, std) = if model.normalize() {
+        mix.normalize_params()
+    } else {
+        (0.0f32, 1.0f32)
+    };
+    let inv_std = 1.0 / std;
+
+    let weight = transition_weight(n);
+    let amounts = shift_amounts(shifts);
+    let passes = amounts.len();
+    let total_calls = count_segments(len, stride, shifts);
+    let mut calls = 0usize;
+
+    let mut seg_l = vec![0f32; n];
+    let mut seg_r = vec![0f32; n];
+    let mut out: Vec<[Vec<f32>; 2]> = wanted
+        .iter()
+        .map(|_| [vec![0f32; n], vec![0f32; n]])
+        .collect();
+
+    if passes == 1 {
+        let scale = WeightScale::new(len, n, stride, &weight, std);
+        let mut win: Vec<[Vec<f32>; 2]> = Vec::with_capacity(wanted.len());
+        for _ in wanted {
+            let mut l = Vec::new();
+            let mut r = Vec::new();
+            l.try_reserve_exact(n).map_err(|_| Error::out_of_memory())?;
+            r.try_reserve_exact(n).map_err(|_| Error::out_of_memory())?;
+            l.resize(n, 0.0);
+            r.resize(n, 0.0);
+            win.push([l, r]);
+        }
+
+        let spec = SegmentInputSpec {
+            len,
+            plen: len,
+            shift: 0,
+            mean,
+            inv_std,
+        };
+        for o in (0..len).step_by(stride) {
+            let chunk_len = n.min(len - o);
+            let delta = n - chunk_len;
+            let start = o as isize - (delta / 2) as isize;
+            fill_segment_input(&mix, &spec, start, &mut seg_l, &mut seg_r);
+
+            model.run_segment(&seg_l, &seg_r, wanted, &mut out)?;
+            calls += 1;
+
+            let trim = delta / 2;
+            for (stem_win, est) in win.iter_mut().zip(&out) {
+                for (c, est_c) in est.iter().enumerate() {
+                    if est_c.len() != n {
+                        return Err(Error::internal("separate: model returned a wrong size"));
+                    }
+                    let dst = &mut stem_win[c][..chunk_len];
+                    let w_slice = &weight[..chunk_len];
+                    let e_slice = &est_c[trim..trim + chunk_len];
+                    for ((d, &w), &s) in dst.iter_mut().zip(w_slice).zip(e_slice) {
+                        *d += w * s;
+                    }
+                }
+            }
+
+            // All frames in [o, o + emit) will receive no further contributions
+            // from later chunks (which start at >= o + stride).
+            let emit = stride.min(len - o);
+            for stem_win in &mut win {
+                scale.apply_denorm(o, &mut stem_win[0][..emit], mean);
+                scale.apply_denorm(o, &mut stem_win[1][..emit], mean);
+            }
+            {
+                let slices: Vec<(&[f32], &[f32])> =
+                    win.iter().map(|w| (&w[0][..emit], &w[1][..emit])).collect();
+                sink.write_frames(o, &slices)?;
+            }
+
+            if o + stride < len {
+                if emit < chunk_len {
+                    let carry = chunk_len - emit;
+                    for stem_win in &mut win {
+                        stem_win[0].copy_within(emit..chunk_len, 0);
+                        stem_win[0][carry..chunk_len].fill(0.0);
+                        stem_win[1].copy_within(emit..chunk_len, 0);
+                        stem_win[1][carry..chunk_len].fill(0.0);
+                    }
+                } else {
+                    for stem_win in &mut win {
+                        stem_win[0][..chunk_len].fill(0.0);
+                        stem_win[1][..chunk_len].fill(0.0);
+                    }
+                }
+            }
+
+            on_segment(calls, total_calls)?;
+        }
+        return Ok(());
+    }
+
+    // Multi-shift fallback (`shifts > 1`): later shift passes revisit earlier frames.
+    let acc = separate_track_multi_shift(
+        model, &mix, stride, wanted, &amounts, mean, std, &weight, &mut seg_l, &mut seg_r,
+        &mut out, on_segment,
+    )?;
+    let slices: Vec<(&[f32], &[f32])> = acc
+        .iter()
+        .map(|s| (s.left.as_slice(), s.right.as_slice()))
+        .collect();
+    sink.write_frames(0, &slices)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn separate_track_multi_shift(
+    model: &mut dyn SegmentModel,
+    mix: &TrackSource<'_>,
+    stride: usize,
+    wanted: &[usize],
+    amounts: &[usize],
+    mean: f32,
+    std: f32,
+    weight: &[f32],
+    seg_l: &mut [f32],
+    seg_r: &mut [f32],
+    out: &mut [[Vec<f32>; 2]],
+    on_segment: &mut dyn FnMut(usize, usize) -> Result<()>,
+) -> Result<Vec<Stereo>> {
+    let n = model.segment_len();
+    let len = mix.len();
+    let inv_std = 1.0 / std;
+    let passes = amounts.len();
+    let total_calls: usize = amounts.iter().map(|d| (len + d).div_ceil(stride)).sum();
+    let mut calls = 0usize;
+
+    let mut acc: Vec<Stereo> = Vec::with_capacity(wanted.len());
+    for _ in wanted {
+        let mut l = Vec::new();
+        let mut r = Vec::new();
+        l.try_reserve_exact(len)
+            .map_err(|_| Error::out_of_memory())?;
+        r.try_reserve_exact(len)
+            .map_err(|_| Error::out_of_memory())?;
+        l.resize(len, 0.0);
+        r.resize(len, 0.0);
+        acc.push(Stereo::from_channels(l, r));
+    }
+
+    for &shift in amounts {
+        let plen = len + shift;
+        let inv_w = WeightScale::new(plen, n, stride, weight, 1.0);
+        let spec = SegmentInputSpec {
+            len,
+            plen,
+            shift,
+            mean,
+            inv_std,
+        };
+        for o in (0..plen).step_by(stride) {
+            let chunk_len = n.min(plen - o);
+            let delta = n - chunk_len;
+            let start = o as isize - (delta / 2) as isize;
+            fill_segment_input(mix, &spec, start, seg_l, seg_r);
+
+            model.run_segment(seg_l, seg_r, wanted, out)?;
+            calls += 1;
+
+            let trim = delta / 2;
+            let i0 = shift.saturating_sub(o);
+            let dst_start = o + i0 - shift;
+            if i0 < chunk_len {
+                for (stem, est) in acc.iter_mut().zip(out.iter()) {
+                    for (c, est_c) in est.iter().enumerate() {
+                        if est_c.len() != n {
+                            return Err(Error::internal("separate: model returned a wrong size"));
+                        }
+                        let dst = &mut stem.channel_mut(c)[dst_start..];
+                        let w_slice = &weight[i0..chunk_len];
+                        let e_slice = &est_c[trim + i0..trim + chunk_len];
+                        inv_w.accum_weighted(o + i0, dst, w_slice, e_slice);
+                    }
+                }
+            }
+            on_segment(calls, total_calls)?;
+        }
+    }
+
+    let scale = std / passes as f32;
+    for stem in &mut acc {
+        for v in stem.left.iter_mut().chain(stem.right.iter_mut()) {
+            *v = *v * scale + mean;
+        }
+    }
+    Ok(acc)
+}
+
 pub(crate) fn separate_track_source(
     model: &mut dyn SegmentModel,
     mix: TrackSource<'_>,
@@ -416,19 +718,41 @@ pub(crate) fn separate_track_source(
         return Ok(wanted.iter().map(|_| Stereo::new()).collect());
     }
 
-    // 1.1 Track normalisation: mean and unbiased std of the mono fold-down.
-    let (mean, std) = if model.normalize() {
-        mix.normalize_params()
-    } else {
-        (0.0f32, 1.0f32)
-    };
-    let inv_std = 1.0 / std;
-
-    let weight = transition_weight(n);
+    // For multi-shift runs, return the accumulator directly instead of double-
+    // allocating full-track output buffers inside both the fallback and sink.
     let amounts = shift_amounts(shifts);
-    let passes = amounts.len();
-    let total_calls = count_segments(len, stride, shifts);
-    let mut calls = 0usize;
+    if amounts.len() > 1 {
+        let (mean, std) = if model.normalize() {
+            mix.normalize_params()
+        } else {
+            (0.0f32, 1.0f32)
+        };
+        let weight = transition_weight(n);
+        let mut seg_l = vec![0f32; n];
+        let mut seg_r = vec![0f32; n];
+        let mut out: Vec<[Vec<f32>; 2]> = wanted
+            .iter()
+            .map(|_| [vec![0f32; n], vec![0f32; n]])
+            .collect();
+        return separate_track_multi_shift(
+            model, &mix, stride, wanted, &amounts, mean, std, &weight, &mut seg_l, &mut seg_r,
+            &mut out, on_segment,
+        );
+    }
+
+    struct CollectSink {
+        acc: Vec<Stereo>,
+    }
+
+    impl FrameSink for CollectSink {
+        fn write_frames(&mut self, start: usize, stems: &[(&[f32], &[f32])]) -> Result<()> {
+            for (dst, (l, r)) in self.acc.iter_mut().zip(stems) {
+                dst.left[start..start + l.len()].copy_from_slice(l);
+                dst.right[start..start + r.len()].copy_from_slice(r);
+            }
+            Ok(())
+        }
+    }
 
     let mut acc: Vec<Stereo> = Vec::with_capacity(wanted.len());
     for _ in wanted {
@@ -442,116 +766,9 @@ pub(crate) fn separate_track_source(
         r.resize(len, 0.0);
         acc.push(Stereo::from_channels(l, r));
     }
-    let mut seg_l = vec![0f32; n];
-    let mut seg_r = vec![0f32; n];
-    let mut out: Vec<[Vec<f32>; 2]> = wanted
-        .iter()
-        .map(|_| [vec![0f32; n], vec![0f32; n]])
-        .collect();
-
-    for &shift in &amounts {
-        // This pass sees `shift` zeros followed by the normalised mix.
-        let plen = len + shift;
-        let inv_w: Option<WeightScale> = (passes > 1)
-            .then(|| WeightScale::new(plen, n, stride, &weight, 1.0));
-        for o in chunk_offsets(plen, stride) {
-            let chunk_len = n.min(plen - o);
-            // 1.2: a short (last) chunk is centred in its segment and the
-            // rest of the segment is the real audio around it where the
-            // track has any, zeros outside the track.
-            let delta = n - chunk_len;
-            let start = o as isize - (delta / 2) as isize;
-            // Contiguous split: leading zeros, mix copy/normalise, trailing zeros.
-            let m_first = start - shift as isize;
-            let valid_start = if start < 0 {
-                ((-start) as usize).min(n)
-            } else {
-                0
-            }
-            .max(if m_first < 0 {
-                ((-m_first) as usize).min(n)
-            } else {
-                0
-            });
-            let max_end_plen = if start < plen as isize {
-                ((plen as isize - start) as usize).min(n)
-            } else {
-                0
-            };
-            let max_end_mix = if m_first < len as isize {
-                ((len as isize - m_first) as usize).min(n)
-            } else {
-                0
-            };
-            let valid_end = max_end_plen.min(max_end_mix).max(valid_start);
-            if valid_start > 0 {
-                seg_l[..valid_start].fill(0.0);
-                seg_r[..valid_start].fill(0.0);
-            }
-            if valid_end > valid_start {
-                let mix_off = (m_first + valid_start as isize) as usize;
-                mix.copy_normalized(
-                    mix_off,
-                    &mut seg_l[valid_start..valid_end],
-                    &mut seg_r[valid_start..valid_end],
-                    mean,
-                    inv_std,
-                );
-            }
-            if valid_end < n {
-                seg_l[valid_end..].fill(0.0);
-                seg_r[valid_end..].fill(0.0);
-            }
-
-            model.run_segment(&seg_l, &seg_r, wanted, &mut out)?;
-            calls += 1;
-
-            // Overlap-add the centre `chunk_len` samples with the FIRST
-            // `chunk_len` weights; the first `shift` samples of the padded track
-            // are dropped.
-            let trim = delta / 2;
-            let i0 = shift.saturating_sub(o);
-            let dst_start = o + i0 - shift;
-            if i0 < chunk_len {
-                for (stem, est) in acc.iter_mut().zip(&out) {
-                    for (c, est_c) in est.iter().enumerate() {
-                        if est_c.len() != n {
-                            return Err(Error::internal("separate: model returned a wrong size"));
-                        }
-                        let dst = &mut stem.channel_mut(c)[dst_start..];
-                        let w_slice = &weight[i0..chunk_len];
-                        let e_slice = &est_c[trim + i0..trim + chunk_len];
-                        if let Some(scale) = &inv_w {
-                            scale.accum_weighted(o + i0, dst, w_slice, e_slice);
-                        } else {
-                            for ((d, &w), &s) in dst.iter_mut().zip(w_slice).zip(e_slice) {
-                                *d += w * s;
-                            }
-                        }
-                    }
-                }
-            }
-            on_segment(calls, total_calls)?;
-        }
-        if passes == 1 {
-            let scale = WeightScale::new(plen, n, stride, &weight, std);
-            for stem in acc.iter_mut() {
-                scale.apply_denorm(shift, &mut stem.left, mean);
-                scale.apply_denorm(shift, &mut stem.right, mean);
-            }
-        }
-    }
-
-    if passes > 1 {
-        // Average the passes and undo the normalisation.
-        let scale = std / passes as f32;
-        for stem in acc.iter_mut() {
-            for v in stem.left.iter_mut().chain(stem.right.iter_mut()) {
-                *v = *v * scale + mean;
-            }
-        }
-    }
-    Ok(acc)
+    let mut sink = CollectSink { acc };
+    separate_track_streaming(model, mix, stride, wanted, shifts, &mut sink, on_segment)?;
+    Ok(sink.acc)
 }
 
 #[cfg(test)]
@@ -898,5 +1115,193 @@ mod tests {
         let stems = separate_track(&mut model, &mix, 2, &[0], 0, &mut |_, _| Ok(())).unwrap();
         assert!((model.seen_first_left.unwrap() - 10.0).abs() < 1e-6);
         assert!((stems[0].left[2] - 10.02).abs() < 1e-5);
+    }
+
+    #[test]
+    fn streaming_matches_buffered_reference_bit_exact() {
+        use crate::testutil::TempDir;
+        use crate::wav::{MappedWav, WavWriter, write_wav_f32};
+
+        fn buffered_reference(
+            model: &mut dyn SegmentModel,
+            mix: &Stereo,
+            stride: usize,
+            wanted: &[usize],
+        ) -> Vec<Stereo> {
+            let n = model.segment_len();
+            let len = mix.len();
+            if len == 0 {
+                return wanted.iter().map(|_| Stereo::new()).collect();
+            }
+            let (mean, std) = if model.normalize() {
+                normalize_params_stereo(mix)
+            } else {
+                (0.0, 1.0)
+            };
+            let inv_std = 1.0 / std;
+            let weight = transition_weight(n);
+            let mut acc: Vec<Stereo> = wanted.iter().map(|_| Stereo::silence(len)).collect();
+            let mut seg_l = vec![0f32; n];
+            let mut seg_r = vec![0f32; n];
+            let mut out: Vec<[Vec<f32>; 2]> = wanted
+                .iter()
+                .map(|_| [vec![0f32; n], vec![0f32; n]])
+                .collect();
+            let spec = SegmentInputSpec {
+                len,
+                plen: len,
+                shift: 0,
+                mean,
+                inv_std,
+            };
+            for o in chunk_offsets(len, stride) {
+                let chunk_len = n.min(len - o);
+                let delta = n - chunk_len;
+                let start = o as isize - (delta / 2) as isize;
+                fill_segment_input(
+                    &TrackSource::Planar(mix),
+                    &spec,
+                    start,
+                    &mut seg_l,
+                    &mut seg_r,
+                );
+                model.run_segment(&seg_l, &seg_r, wanted, &mut out).unwrap();
+                let trim = delta / 2;
+                for (stem, est) in acc.iter_mut().zip(&out) {
+                    for (c, est_c) in est.iter().enumerate() {
+                        for ((d, &w), &s) in stem.channel_mut(c)[o..o + chunk_len]
+                            .iter_mut()
+                            .zip(&weight[..chunk_len])
+                            .zip(&est_c[trim..trim + chunk_len])
+                        {
+                            *d += w * s;
+                        }
+                    }
+                }
+            }
+            let scale = WeightScale::new(len, n, stride, &weight, std);
+            for stem in &mut acc {
+                scale.apply_denorm(0, &mut stem.left, mean);
+                scale.apply_denorm(0, &mut stem.right, mean);
+            }
+            acc
+        }
+
+        let n = 64usize;
+        let gains = vec![0.6, 0.25, -0.15];
+        for stride in [16usize, 32, 45, 48, 64] {
+            for len in [0usize, 1, 2, 63, 64, 65, 95, 96, 97, 239, 511, 959] {
+                let mix = noise(len, (len * 31 + stride) as u64 + 1);
+                let mut m_ref = GainModel {
+                    n,
+                    gains: gains.clone(),
+                    calls: 0,
+                    seen_nonzero: vec![],
+                };
+                let mut m_stream = GainModel {
+                    n,
+                    gains: gains.clone(),
+                    calls: 0,
+                    seen_nonzero: vec![],
+                };
+                let want = buffered_reference(&mut m_ref, &mix, stride, &[0, 1, 2]);
+                let got =
+                    separate_track(&mut m_stream, &mix, stride, &[0, 1, 2], 0, &mut |_, _| {
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(got.len(), want.len());
+                for (s_idx, (g, w)) in got.iter().zip(&want).enumerate() {
+                    for c in 0..2 {
+                        let gb: Vec<u32> = g.channel(c).iter().map(|v| v.to_bits()).collect();
+                        let wb: Vec<u32> = w.channel(c).iter().map(|v| v.to_bits()).collect();
+                        assert_eq!(
+                            gb, wb,
+                            "bit mismatch stride={stride} len={len} stem={s_idx} ch={c}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify Mapped stereo and Mapped mono sources also match bit-for-bit.
+        let dir = TempDir::new("chunk-mapped-parity");
+        let mix_stereo = noise(317, 77);
+        let stereo_path = dir.path().join("stereo.wav");
+        write_wav_f32(&stereo_path, &mix_stereo, 44_100).unwrap();
+        let mapped_stereo = MappedWav::open(&stereo_path).unwrap();
+        let mut m1 = GainModel {
+            n,
+            gains: gains.clone(),
+            calls: 0,
+            seen_nonzero: vec![],
+        };
+        let mut m2 = GainModel {
+            n,
+            gains: gains.clone(),
+            calls: 0,
+            seen_nonzero: vec![],
+        };
+        let want_s =
+            separate_track(&mut m1, &mix_stereo, 48, &[0, 2], 0, &mut |_, _| Ok(())).unwrap();
+        let got_s = separate_track_source(
+            &mut m2,
+            TrackSource::Mapped(&mapped_stereo),
+            48,
+            &[0, 2],
+            0,
+            &mut |_, _| Ok(()),
+        )
+        .unwrap();
+        for (g, w) in got_s.iter().zip(&want_s) {
+            assert_eq!(
+                g.left.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                w.left.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                g.right.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                w.right.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+        }
+
+        let mono_path = dir.path().join("mono.wav");
+        let mut mw = WavWriter::create_with_channels(&mono_path, 44_100, 1).unwrap();
+        mw.write_interleaved(&mix_stereo.left).unwrap();
+        mw.finish().unwrap();
+        let mapped_mono = MappedWav::open(&mono_path).unwrap();
+        let dual_mono = Stereo::from_mono(mix_stereo.left.clone());
+        let mut m3 = GainModel {
+            n,
+            gains: gains.clone(),
+            calls: 0,
+            seen_nonzero: vec![],
+        };
+        let mut m4 = GainModel {
+            n,
+            gains,
+            calls: 0,
+            seen_nonzero: vec![],
+        };
+        let want_m =
+            separate_track(&mut m3, &dual_mono, 45, &[0, 1], 0, &mut |_, _| Ok(())).unwrap();
+        let got_m = separate_track_source(
+            &mut m4,
+            TrackSource::Mapped(&mapped_mono),
+            45,
+            &[0, 1],
+            0,
+            &mut |_, _| Ok(()),
+        )
+        .unwrap();
+        for (g, w) in got_m.iter().zip(&want_m) {
+            assert_eq!(
+                g.left.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                w.left.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                g.right.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                w.right.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+        }
     }
 }

@@ -137,7 +137,10 @@ impl Library {
     /// [`Library::open`] that offloads removal of `.staging-*`, `.trash-*`,
     /// `stems.partial`, and `stems.old` directories to a background thread via
     /// O(1) rename into `gc_dir` when provided on the same volume.
-    pub fn open_with_gc_dir(root: PathBuf, gc_dir: Option<&Path>) -> io::Result<(Self, LoadReport)> {
+    pub fn open_with_gc_dir(
+        root: PathBuf,
+        gc_dir: Option<&Path>,
+    ) -> io::Result<(Self, LoadReport)> {
         let (entries, report) = Self::scan_root(&root, gc_dir)?;
         Ok((
             Library {

@@ -224,7 +224,9 @@ pub mod resample {
         // SAFETY: SSE2 is mandatory on all x86_64 targets, and all four input
         // slices have compile-time fixed length TAPS == 64 (a multiple of 4).
         unsafe {
-            use std::arch::x86_64::{_mm_add_ps, _mm_loadu_ps, _mm_mul_ps, _mm_setzero_ps, _mm_storeu_ps};
+            use std::arch::x86_64::{
+                _mm_add_ps, _mm_loadu_ps, _mm_mul_ps, _mm_setzero_ps, _mm_storeu_ps,
+            };
             let mut al0 = _mm_setzero_ps();
             let mut al1 = _mm_setzero_ps();
             let mut ar0 = _mm_setzero_ps();
@@ -747,8 +749,11 @@ pub mod mixer {
                             if src.mix.len() >= mix_end {
                                 let mslice = &src.mix[start_pos * 2..mix_end];
                                 let oslice = &mut out[f * 2..(f + run) * 2];
-                                for (dst, pair) in
-                                    oslice.as_chunks_mut::<2>().0.iter_mut().zip(mslice.as_chunks::<2>().0)
+                                for (dst, pair) in oslice
+                                    .as_chunks_mut::<2>()
+                                    .0
+                                    .iter_mut()
+                                    .zip(mslice.as_chunks::<2>().0)
                                 {
                                     let l = (finite(pair[0]) * g).clamp(-1.0, 1.0);
                                     let r = (finite(pair[1]) * g).clamp(-1.0, 1.0);
@@ -795,7 +800,8 @@ pub mod mixer {
                                     slices[k_idx] = &src.stems[c][sample_start..need_end];
                                     ch_peaks[k_idx] = self.meters[c];
                                 }
-                                for (i, dst) in oslice.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                                for (i, dst) in oslice.as_chunks_mut::<2>().0.iter_mut().enumerate()
+                                {
                                     let idx = i * 2;
                                     let (mut sl, mut sr) = (0.0f32, 0.0f32);
                                     for k_idx in 0..active_len {

@@ -397,9 +397,8 @@ impl WavWriter {
                     dst[1] = r;
                 }
                 // SAFETY: every bit pattern is valid u8 and `buf[..take * 2]` is initialized.
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), take * 8)
-                };
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), take * 8) };
                 out.write_all(bytes)
                     .map_err(|e| Error::from_write(&e, &self.dst))?;
                 pos += take;
@@ -459,6 +458,30 @@ impl WavWriter {
     /// Intended for staging directories where an outer commit handles durability.
     pub fn finish_nosync(self) -> Result<()> {
         self.finish_inner(false)
+    }
+
+    /// Patches the header, flushes, closes the file handle, and returns the
+    /// RAII temporary file guard without renaming it to a final path.
+    /// Used for intermediate multi-pass scratch residuals that will be
+    /// memory-mapped and then automatically unlinked on drop.
+    pub(crate) fn finish_as_temp(mut self) -> Result<TempFile> {
+        let Some(out) = self.out.take() else {
+            return Err(Error::internal("finish after finish"));
+        };
+        let dst = self.dst.clone();
+        let werr = |e: std::io::Error| Error::from_write(&e, &dst);
+        let mut file = out.into_inner().map_err(|e| werr(e.into_error()))?;
+        file.seek(SeekFrom::Start(0)).map_err(werr)?;
+        file.write_all(&float_header(
+            self.channels,
+            self.sample_rate,
+            self.data_bytes,
+        ))
+        .map_err(werr)?;
+        drop(file);
+        self.tmp
+            .take()
+            .ok_or_else(|| Error::internal("missing temp file"))
     }
 }
 
@@ -709,6 +732,7 @@ pub struct MappedWav {
     samples: usize,
     channels: u16,
     sample_rate: u32,
+    format: SampleFormat,
 }
 
 impl MappedWav {
@@ -736,6 +760,7 @@ impl MappedWav {
                     samples,
                     channels: spec.channels,
                     sample_rate: spec.sample_rate,
+                    format: spec.format,
                 });
             }
         }
@@ -747,7 +772,18 @@ impl MappedWav {
             offset: 0,
             channels: wav.spec.channels,
             sample_rate: wav.spec.sample_rate,
+            format: wav.spec.format,
         })
+    }
+
+    /// Sample encoding of the underlying WAV file.
+    pub fn sample_format(&self) -> SampleFormat {
+        self.format
+    }
+
+    /// True when the underlying file is stored as 32-bit IEEE float WAV.
+    pub fn is_f32(&self) -> bool {
+        self.format == SampleFormat::F32
     }
 
     /// All samples, interleaved (`frames() * channels()` values).

@@ -98,7 +98,12 @@ pub(crate) fn extra_worker_count(sources: usize, max_threads: usize) -> usize {
     total.saturating_sub(1)
 }
 
-fn make_workers<S>(first: &S, sources: usize, max_threads: usize, clone: impl Fn(&S) -> S) -> Vec<S> {
+fn make_workers<S>(
+    first: &S,
+    sources: usize,
+    max_threads: usize,
+    clone: impl Fn(&S) -> S,
+) -> Vec<S> {
     let n = extra_worker_count(sources, max_threads);
     (0..n).map(|_| clone(first)).collect()
 }

@@ -7,7 +7,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::artwork;
 use crate::audio::output::BackendFactory;
@@ -32,6 +32,10 @@ pub const MAX_MODEL_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_TAG_CHARS: usize = 1024;
 /// Maximum number of model download requests waiting behind the active one.
 const MAX_QUEUED_DOWNLOADS: usize = 32;
+/// Age after which another session's cached drag-out copies are pruned.
+/// Kept long enough that DAWs holding live file references to dragged stems
+/// during a working session are not disrupted.
+const DRAG_STALE_AFTER: Duration = Duration::from_secs(4 * 60 * 60);
 
 /// Folders the app owns.
 #[derive(Debug, Clone)]
@@ -183,6 +187,37 @@ impl Drop for RemovingGuard<'_> {
     }
 }
 
+/// Per-process drag cache generations so a re-split always writes new drag
+/// copies into a fresh subdirectory even if an earlier drag file could not be
+/// deleted (e.g. a DAW sharing lock on Windows).
+struct DragCopyState {
+    nonce: String,
+    generations: HashMap<String, u64>,
+}
+
+impl DragCopyState {
+    fn new() -> Self {
+        Self {
+            nonce: util::new_session_id()[..8].to_string(),
+            generations: HashMap::new(),
+        }
+    }
+
+    fn generation_dir_name(&self, id: &str) -> String {
+        let generation = self.generations.get(id).copied().unwrap_or(0);
+        format!("{}-{generation}", self.nonce)
+    }
+
+    fn bump(&mut self, id: &str) {
+        let entry = self.generations.entry(id.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    fn forget(&mut self, id: &str) {
+        self.generations.remove(id);
+    }
+}
+
 pub struct AppCore {
     pub paths: AppPaths,
     engine: EngineResult<Arc<dyn Engine>>,
@@ -195,7 +230,12 @@ pub struct AppCore {
     split_actions: Mutex<()>,
     scans: Worker<String>,
     exports: Mutex<()>,
-    drag_copies: Mutex<()>,
+    /// Serializes concurrent `prepare_drag` calls; never acquired by
+    /// `split_inner` or `remove_session`.
+    drag_prepare: Mutex<()>,
+    /// Per-session drag cache generations (microsecond critical sections only;
+    /// never held across filesystem I/O or waits).
+    drag_state: Mutex<DragCopyState>,
     session_locks: SessionLocks,
     removing: Mutex<HashSet<String>>,
     downloads: Worker<DownloadJob>,
@@ -453,7 +493,8 @@ impl AppCore {
                 split_actions: Mutex::new(()),
                 scans,
                 exports: Mutex::new(()),
-                drag_copies: Mutex::new(()),
+                drag_prepare: Mutex::new(()),
+                drag_state: Mutex::new(DragCopyState::new()),
                 session_locks: SessionLocks::default(),
                 removing: Mutex::new(HashSet::new()),
                 downloads,
@@ -473,20 +514,22 @@ impl AppCore {
             let core_bg = Arc::clone(&core);
             let _ = std::thread::Builder::new()
                 .name("splitsound-library-init".into())
-                .spawn(move || match core_bg.library.hydrate(Some(&core_bg.paths.cache_dir)) {
-                    Ok(report) => {
-                        for id in &report.repaired {
-                            log::info!(
-                                "library: repaired session {id} interrupted by a previous exit"
-                            );
+                .spawn(
+                    move || match core_bg.library.hydrate(Some(&core_bg.paths.cache_dir)) {
+                        Ok(report) => {
+                            for id in &report.repaired {
+                                log::info!(
+                                    "library: repaired session {id} interrupted by a previous exit"
+                                );
+                            }
+                            for id in report.pending_scans {
+                                core_bg.scans.push(id);
+                            }
+                            core_bg.library_changed();
                         }
-                        for id in report.pending_scans {
-                            core_bg.scans.push(id);
-                        }
-                        core_bg.library_changed();
-                    }
-                    Err(e) => log::error!("library: background hydration failed: {e}"),
-                });
+                        Err(e) => log::error!("library: background hydration failed: {e}"),
+                    },
+                );
         }
         Ok(core)
     }
@@ -656,16 +699,19 @@ impl AppCore {
         // Wait for any in-flight readers (`get_peaks`, `get_artwork`,
         // `playback_load`, `prepare_drag`, `export_stems`) to drop all file
         // handles and memory mappings for this session, and prevent new ones
-        // from opening while we unload and remove the folder.
+        // from opening while we unload and remove the folder. Lock order:
+        // `session_lock` -> `drag_state` -> `handed_out` (never takes
+        // `drag_prepare`, and disk cleanup of `drag_dir/<id>` runs unlocked
+        // afterwards so a Windows retry never stalls unrelated drags).
         let session_lock = self.session_locks.get(id);
         let _write = write_lock(&session_lock);
         self.player.unload_if(id)?;
         self.library.remove(id)?;
-        let drag = self.paths.drag_dir.join(id);
-        let _ = util::remove_dir_all_retry(&drag);
-        lock(&self.handed_out).retain(|p| !p.starts_with(&drag));
+        lock(&self.drag_state).forget(id);
+        self.revoke_drag_paths_for(id);
         drop(_write);
         self.session_locks.forget(id);
+        self.remove_drag_dir_files(id);
         Ok(())
     }
 
@@ -1194,6 +1240,7 @@ impl AppCore {
                 "The separation finished without producing every stem. Please try again.",
             ));
         }
+        validate_staged_stems(&dir, &partial, stems)?;
         if cancel.is_cancelled() {
             return Err(IpcError::cancelled());
         }
@@ -1209,10 +1256,15 @@ impl AppCore {
         );
         // Serialize against in-flight stem readers (`get_peaks`, `prepare_drag`,
         // `export_stems`, `playback_load`) and synchronously drop any existing
-        // stem mappings from the player before renaming `stems/`.
+        // stem mappings from the player before renaming `stems/`. Lock order:
+        // `session_lock` -> `drag_state` -> `handed_out` (never takes
+        // `drag_prepare`, so unrelated sessions can drag concurrently).
         let session = {
             let session_lock = self.session_locks.get(id);
             let _write = write_lock(&session_lock);
+            if cancel.is_cancelled() {
+                return Err(IpcError::cancelled());
+            }
             // A first split has no existing stem mappings to release. Keep the
             // original playing while the new files and metadata are installed.
             let needs_detach = !session.stems.is_empty() || dir.join("stems").exists();
@@ -1271,7 +1323,11 @@ impl AppCore {
             // Exclude `stems.old` from the committed size calculation (it is
             // dropped right after the metadata write succeeds).
             let old = dir.join("stems.old");
-            let old_size = if old.exists() { util::dir_size(&old) } else { 0 };
+            let old_size = if old.exists() {
+                util::dir_size(&old)
+            } else {
+                0
+            };
             let final_size = util::dir_size(&dir).saturating_sub(old_size);
             let elapsed = started.elapsed().as_secs_f64();
             let committed = self.library.update_with_size(id, final_size, |s, prev| {
@@ -1300,6 +1356,14 @@ impl AppCore {
                     return Err(e);
                 }
             };
+            // Only after commit succeeds: advance the drag generation and
+            // revoke prior-generation authorization while still holding
+            // `session_lock`. Prior generation files stay on disk until they
+            // age past `DRAG_STALE_AFTER` (or app restart) so DAWs referencing
+            // recently dragged stems by path are not broken and commit never
+            // stalls on a Windows file lock.
+            lock(&self.drag_state).bump(id);
+            self.revoke_drag_paths_for(id);
             self.player.reattach(&session, &dir);
             session
         };
@@ -1451,16 +1515,126 @@ impl AppCore {
         })
     }
 
+    /// Revokes `handed_out` authorization for all drag paths under session `id`
+    /// without removing files on disk.
+    fn revoke_drag_paths_for(&self, id: &str) {
+        let drag = self.paths.drag_dir.join(id);
+        let canon = dunce_canonicalize(&drag).ok().or_else(|| {
+            dunce_canonicalize(&self.paths.drag_dir)
+                .ok()
+                .map(|root| root.join(id))
+        });
+        lock(&self.handed_out)
+            .retain(|p| !p.starts_with(&drag) && canon.as_ref().is_none_or(|c| !p.starts_with(c)));
+    }
+
+    /// Removes one deleted session's drag-out directory on disk. Called after
+    /// releasing locks so Windows sharing retries never stall unrelated drags.
+    fn remove_drag_dir_files(&self, id: &str) {
+        let drag = self.paths.drag_dir.join(id);
+        if let Err(e) = util::remove_dir_all_retry(&drag)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            log::warn!("couldn't remove drag files in {}: {e}", drag.display());
+        }
+    }
+
+    /// Prunes other sessions' drag-out subdirectories whose directory and file
+    /// modification times are older than [`DRAG_STALE_AFTER`]. Caller must hold
+    /// `self.drag_prepare`.
+    fn prune_stale_drag_dirs(&self, keep_id: &str, now: SystemTime) {
+        let Ok(rd) = fs::read_dir(&self.paths.drag_dir) else {
+            return;
+        };
+        let keep = std::ffi::OsStr::new(keep_id);
+        for entry in rd.flatten() {
+            if entry.file_name().as_os_str() == keep {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            if !is_dir_tree_stale(&path, now, DRAG_STALE_AFTER) {
+                continue;
+            }
+            let canon = dunce_canonicalize(&path).ok();
+            // Never retry here: if a DAW holds an open handle on Windows, skip
+            // it immediately instead of blocking `drag_prepare` for a second.
+            if fs::remove_dir_all(&path).is_ok() || !path.exists() {
+                lock(&self.handed_out).retain(|p| {
+                    !p.starts_with(&path) && canon.as_ref().is_none_or(|c| !p.starts_with(c))
+                });
+            } else {
+                let candidates: Vec<PathBuf> = {
+                    let handed = lock(&self.handed_out);
+                    handed
+                        .iter()
+                        .filter(|p| {
+                            p.starts_with(&path) || canon.as_ref().is_some_and(|c| p.starts_with(c))
+                        })
+                        .cloned()
+                        .collect()
+                };
+                let missing: Vec<PathBuf> =
+                    candidates.into_iter().filter(|p| !p.exists()).collect();
+                if !missing.is_empty() {
+                    let mut handed = lock(&self.handed_out);
+                    for p in &missing {
+                        handed.remove(p);
+                    }
+                }
+            }
+        }
+    }
+
     /// Makes "Song title (Vocals).wav" copies in the drag folder.
     pub fn prepare_drag(&self, id: &str, stem_ids: &[StemId]) -> IpcResult<Vec<String>> {
-        let _drag = lock(&self.drag_copies);
+        // Lock order: `session_lock` -> `drag_prepare` -> `drag_state` -> `handed_out`.
+        // Taking `session_lock` before `drag_prepare` ensures a drag waiting on
+        // this session's re-split does not block drags for unrelated sessions.
         let session_lock = self.session_locks.get(id);
         let _read = read_lock(&session_lock);
+        let _prepare = lock(&self.drag_prepare);
         let s = self.library.get(id)?;
         let dir = self.library.dir(id)?;
         let stems = Self::checked_stems(&s, stem_ids)?;
-        let drag = self.paths.drag_dir.join(id);
+        fs::create_dir_all(&self.paths.drag_dir)
+            .map_err(|e| IpcError::io("prepare the files", &e))?;
+        let now = SystemTime::now();
+        self.prune_stale_drag_dirs(id, now);
+        let session_drag = self.paths.drag_dir.join(id);
+        let gen_name = lock(&self.drag_state).generation_dir_name(id);
+        let drag = session_drag.join(&gen_name);
         fs::create_dir_all(&drag).map_err(|e| IpcError::io("prepare the files", &e))?;
+        // Age-prune older split-generation folders only once past
+        // `DRAG_STALE_AFTER` so DAWs still referencing recently dragged stems
+        // keep working across re-splits. Never retries, never touches files or
+        // symlinks.
+        if let Ok(rd) = fs::read_dir(&session_drag) {
+            let keep = std::ffi::OsStr::new(&gen_name);
+            for entry in rd.flatten() {
+                if entry.file_name().as_os_str() == keep {
+                    continue;
+                }
+                if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    let old_gen = entry.path();
+                    if !is_dir_tree_stale(&old_gen, now, DRAG_STALE_AFTER) {
+                        continue;
+                    }
+                    let canon = dunce_canonicalize(&old_gen).ok();
+                    if fs::remove_dir_all(&old_gen).is_ok() || !old_gen.exists() {
+                        lock(&self.handed_out).retain(|p| {
+                            !p.starts_with(&old_gen)
+                                && canon.as_ref().is_none_or(|c| !p.starts_with(c))
+                        });
+                    }
+                }
+            }
+        }
         let title = sanitize_file_stem(&s.track.title);
         let mut out = Vec::with_capacity(stems.len());
         for st in &stems {
@@ -1468,11 +1642,14 @@ impl AppCore {
             let name = format!("{title} ({}).wav", st.display_name());
             let target = drag.join(&name);
             let src_meta = fs::metadata(&src)
-                .map_err(|_| IpcError::not_found("This stem's file is missing."))?;
-            let fresh = fs::metadata(&target).is_ok_and(|m| {
-                m.len() == src_meta.len()
+                .ok()
+                .filter(|m| m.is_file())
+                .ok_or_else(|| IpcError::not_found("This stem's file is missing."))?;
+            let fresh = fs::symlink_metadata(&target).is_ok_and(|m| {
+                m.is_file()
+                    && m.len() == src_meta.len()
                     && match (m.modified(), src_meta.modified()) {
-                        (Ok(a), Ok(b)) => a >= b,
+                        (Ok(dst_mod), Ok(src_mod)) => dst_mod >= src_mod,
                         _ => false,
                     }
             });
@@ -1480,6 +1657,10 @@ impl AppCore {
                 util::copy_file_fast(&src, &target)
                     .map_err(|e| IpcError::io("prepare the files", &e))?;
             }
+            let touch = src_meta
+                .modified()
+                .map_or_else(|_| SystemTime::now(), |m| m.max(SystemTime::now()));
+            touch_mtime(&target, touch);
             let c =
                 dunce_canonicalize(&target).map_err(|e| IpcError::io("prepare the files", &e))?;
             lock(&self.handed_out).insert(c.clone());
@@ -1493,20 +1674,21 @@ impl AppCore {
     pub fn check_drag_paths(&self, paths: &[PathBuf]) -> IpcResult<Vec<PathBuf>> {
         let root = dunce_canonicalize(&self.paths.drag_dir)
             .map_err(|e| IpcError::io("drag the files", &e))?;
+        let deny = || IpcError::not_found("Only stems prepared by SplitSound can be dragged out.");
+        let mut canonical = Vec::with_capacity(paths.len());
+        for p in paths {
+            let c = dunce_canonicalize(p).map_err(|_| file_not_found())?;
+            if !c.is_file() || !c.starts_with(&root) {
+                return Err(deny());
+            }
+            canonical.push(c);
+        }
         let handed = lock(&self.handed_out);
-        paths
-            .iter()
-            .map(|p| {
-                let c = dunce_canonicalize(p).map_err(|_| file_not_found())?;
-                if c.is_file() && c.starts_with(&root) && handed.contains(&c) {
-                    Ok(c)
-                } else {
-                    Err(IpcError::not_found(
-                        "Only stems prepared by SplitSound can be dragged out.",
-                    ))
-                }
-            })
-            .collect()
+        if canonical.iter().all(|c| handed.contains(c)) {
+            Ok(canonical)
+        } else {
+            Err(deny())
+        }
     }
 
     /// Validates a path for `reveal_path`: inside a folder the app owns, or
@@ -1728,4 +1910,601 @@ fn swap_stems(dir: &Path) -> io::Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+/// Updates a file's modification time without requesting write access to its
+/// contents (works on read-only files on Unix and DAW read-shared locks on
+/// Windows).
+fn touch_mtime(path: &Path, time: SystemTime) {
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+        fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .open(path)
+    };
+    #[cfg(not(windows))]
+    let file = fs::File::open(path);
+    if let Ok(f) = file {
+        let _ = f.set_modified(time);
+    }
+}
+
+/// Opens a WAV file, validates its header with [`crate::audio::wav::read_info`],
+/// drops the handle immediately (critical on Windows before renaming), and
+/// verifies it is in the working format with a finalized, non-truncated data
+/// payload matching the declared header size.
+fn inspect_working_wav(path: &Path) -> io::Result<crate::audio::wav::WavInfo> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let file_len = meta.len();
+    let info = crate::audio::wav::read_info(&mut file)?;
+    file.seek(SeekFrom::Start(4))?;
+    let mut riff_bytes = [0u8; 4];
+    file.read_exact(&mut riff_bytes)?;
+    let riff_size = u32::from_le_bytes(riff_bytes);
+    let size_pos = info
+        .data_offset
+        .checked_sub(4)
+        .filter(|&p| p >= 16)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid WAV data offset"))?;
+    file.seek(SeekFrom::Start(size_pos))?;
+    let mut declared_bytes = [0u8; 4];
+    file.read_exact(&mut declared_bytes)?;
+    let declared = u32::from_le_bytes(declared_bytes);
+    drop(file);
+    if !info.is_working_format() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WAV is not 32-bit float 44.1 kHz stereo",
+        ));
+    }
+    if declared == 0 && info.data_len > 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WAV data chunk size was not finalized",
+        ));
+    }
+    let data_end = if declared == u32::MAX {
+        // Working WAV headers saturate at `u32::MAX` past 4 GiB; verify the
+        // payload reaches the sentinel threshold and rely on exact frame-count
+        // parity against `mix.wav` above that size.
+        if file_len.saturating_sub(info.data_offset) < u64::from(u32::MAX) {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "WAV payload is shorter than sentinel header length",
+            ));
+        }
+        info.data_offset
+            .checked_add(info.data_len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "WAV data range overflow"))?
+    } else {
+        let declared_u64 = u64::from(declared);
+        let data_end = info
+            .data_offset
+            .checked_add(declared_u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "WAV data range overflow"))?;
+        if file_len < data_end || declared_u64 != info.data_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "WAV payload does not match declared header length",
+            ));
+        }
+        data_end
+    };
+    if riff_size == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WAV RIFF chunk size was not finalized",
+        ));
+    }
+    if riff_size == u32::MAX {
+        if file_len.saturating_sub(8) < u64::from(u32::MAX) {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "WAV RIFF chunk is shorter than sentinel header length",
+            ));
+        }
+    } else {
+        let riff_end = 8u64
+            .checked_add(u64::from(riff_size))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "WAV RIFF range overflow"))?;
+        if file_len < riff_end || riff_end < data_end {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "WAV RIFF header size does not match file length",
+            ));
+        }
+    }
+    Ok(info)
+}
+
+/// Validates `mix.wav` and every staged stem in `partial` before `swap_stems`
+/// replaces the live stems folder. Every file handle is dropped before return.
+fn validate_staged_stems(dir: &Path, partial: &Path, stems: &[StemId]) -> IpcResult<()> {
+    let mix_path = dir.join("mix.wav");
+    let mix_info = inspect_working_wav(&mix_path).map_err(|e| {
+        log::warn!("split validation: bad mix {}: {e}", mix_path.display());
+        IpcError::internal(
+            "This song's audio couldn't be verified before saving the stems. Please try again.",
+        )
+    })?;
+    let expected_frames = mix_info.frames();
+    for stem in stems {
+        let stem_file = partial.join(format!("{}.wav", stem.as_str()));
+        let info = inspect_working_wav(&stem_file).map_err(|e| {
+            log::warn!(
+                "split validation: invalid staged stem {}: {e}",
+                stem_file.display()
+            );
+            IpcError::internal(
+                "The separation produced an incomplete or invalid stem file. Please try again.",
+            )
+        })?;
+        if info.frames() != expected_frames {
+            log::warn!(
+                "split validation: staged stem {} has {} frames, expected {}",
+                stem_file.display(),
+                info.frames(),
+                expected_frames
+            );
+            return Err(IpcError::internal(
+                "The separation produced an incomplete or invalid stem file. Please try again.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_mtime_stale(meta: &fs::Metadata, now: SystemTime, max_age: Duration) -> bool {
+    meta.modified()
+        .ok()
+        .and_then(|t| now.duration_since(t).ok())
+        .is_some_and(|age| age > max_age)
+}
+
+fn is_dir_tree_stale(dir: &Path, now: SystemTime, max_age: Duration) -> bool {
+    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if !dir_meta.is_dir() || !is_mtime_stale(&dir_meta, now, max_age) {
+        return false;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if meta.is_dir() {
+            if !is_dir_tree_stale(&path, now, max_age) {
+                return false;
+            }
+        } else if !is_mtime_stale(&meta, now, max_age) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::output::{AudioBackend, NoDeviceBackend};
+    use crate::audio::wav::{WavWriter, WriteFormat, write_working};
+    use crate::engine::EngineConfig;
+    use crate::engine::mock::MockEngine;
+
+    struct TestApp {
+        root: PathBuf,
+        core: Arc<AppCore>,
+    }
+
+    impl TestApp {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("ss-app-{}", util::new_session_id()));
+            let paths = AppPaths::under(&root);
+            let engine: Arc<dyn Engine> = Arc::new(MockEngine::with_time_scale(
+                EngineConfig {
+                    models_dir: paths.models_dir.clone(),
+                    cache_dir: paths.engine_cache_dir.clone(),
+                    onnxruntime: None,
+                },
+                0.0,
+            ));
+            let core = AppCore::start(CoreOptions {
+                paths,
+                engine: Ok(engine),
+                events: Arc::new(RecordingSink::default()),
+                audio: Arc::new(|| Box::new(NoDeviceBackend) as Box<dyn AudioBackend>),
+                version: "0.0.0-test".into(),
+            })
+            .unwrap();
+            Self { root, core }
+        }
+
+        fn insert_ready_session(&self, title: &str, samples: &[f32]) -> String {
+            let id = util::new_session_id();
+            let staging = self.core.library.staging_dir(&id).unwrap();
+            fs::create_dir_all(staging.join("stems")).unwrap();
+            write_working(&staging.join("mix.wav"), samples).unwrap();
+            write_working(&staging.join("stems").join("vocals.wav"), samples).unwrap();
+            let session = Session {
+                id: id.clone(),
+                created_at: now_iso8601(),
+                track: TrackInfo {
+                    path: "/music/test.wav".into(),
+                    file_name: "test.wav".into(),
+                    title: title.into(),
+                    artist: None,
+                    album: None,
+                    duration_sec: (samples.len() / 2) as f64 / 44_100.0,
+                    sample_rate: 44_100,
+                    channels: 2,
+                    codec: "WAV".into(),
+                    bitrate_kbps: None,
+                    file_size_bytes: 64,
+                    has_artwork: false,
+                },
+                status: SessionStatus::Ready,
+                analysis: AnalysisStatus::Done,
+                detections: Vec::new(),
+                suggested_mode: SplitMode::Vocals,
+                split: Some(SplitSummary {
+                    mode: SplitMode::Vocals,
+                    quality: Quality::Fast,
+                    finished_at: now_iso8601(),
+                    elapsed_sec: 0.1,
+                    model_ids: vec!["scnet_small".into()],
+                }),
+                stems: vec![StemInfo {
+                    id: StemId::Vocals,
+                    path: String::new(),
+                    present: true,
+                    active_fraction: 1.0,
+                    peak_db: -6.0,
+                    rms_db: -12.0,
+                    activity: vec![],
+                    contains: vec![],
+                }],
+                error: None,
+            };
+            self.core.library.insert(session, &staging).unwrap();
+            id
+        }
+    }
+
+    impl Drop for TestApp {
+        fn drop(&mut self) {
+            self.core.shutdown();
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[cfg(unix)]
+    fn set_path_mtime(path: &Path, time: SystemTime) {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let dur = time
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let tv = libc::timeval {
+            tv_sec: dur.as_secs() as libc::time_t,
+            tv_usec: dur.subsec_micros() as libc::suseconds_t,
+        };
+        let times = [tv, tv];
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is NUL-terminated and `times` points to a 2-element array.
+        let rc = unsafe { libc::utimes(c_path.as_ptr(), times.as_ptr()) };
+        assert_eq!(
+            rc,
+            0,
+            "utimes({}) failed: {}",
+            path.display(),
+            io::Error::last_os_error()
+        );
+    }
+
+    #[cfg(windows)]
+    fn set_path_mtime(path: &Path, time: SystemTime) {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let f = fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap();
+        f.set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn validate_staged_stems_checks_format_frames_and_truncation() {
+        let dir = std::env::temp_dir().join(format!("ss-stage-{}", util::new_session_id()));
+        let partial = dir.join("stems.partial");
+        fs::create_dir_all(&partial).unwrap();
+        let samples = vec![0.25f32; 200]; // 100 stereo frames
+        write_working(&dir.join("mix.wav"), &samples).unwrap();
+        let vocals = partial.join("vocals.wav");
+        let inst = partial.join("instrumental.wav");
+        write_working(&vocals, &samples).unwrap();
+        write_working(&inst, &samples).unwrap();
+
+        let stems = &[StemId::Vocals, StemId::Instrumental];
+        validate_staged_stems(&dir, &partial, stems).unwrap();
+
+        // Wrong WAV format (16-bit PCM instead of 32-bit float) is rejected.
+        let mut pcm = WavWriter::create(&vocals, WriteFormat::Pcm16, 2, 44_100).unwrap();
+        pcm.write(&samples).unwrap();
+        pcm.finish().unwrap();
+        assert!(validate_staged_stems(&dir, &partial, stems).is_err());
+
+        // Frame count mismatch is rejected.
+        write_working(&vocals, &samples[..198]).unwrap();
+        assert!(validate_staged_stems(&dir, &partial, stems).is_err());
+
+        // Truncated payload shorter than declared header length is rejected,
+        // even when the surviving bytes still match `mix.wav`'s frame count.
+        write_working(&vocals, &samples).unwrap();
+        let mut bytes = fs::read(&vocals).unwrap();
+        let data_size_off = bytes.len() - samples.len() * 4 - 4;
+        let declared_plus_one_frame = ((samples.len() * 4) as u32) + 8;
+        bytes[data_size_off..data_size_off + 4]
+            .copy_from_slice(&declared_plus_one_frame.to_le_bytes());
+        fs::write(&vocals, &bytes).unwrap();
+        assert!(validate_staged_stems(&dir, &partial, stems).is_err());
+
+        // Unpatched streaming header (`data` chunk size == 0 with non-empty data)
+        // is rejected even though `read_info` clamps it to the file length.
+        bytes[data_size_off..data_size_off + 4].copy_from_slice(&0u32.to_le_bytes());
+        fs::write(&vocals, &bytes).unwrap();
+        assert!(validate_staged_stems(&dir, &partial, stems).is_err());
+
+        // Valid `data` chunk size with RIFF size extending past EOF is rejected.
+        write_working(&vocals, &samples).unwrap();
+        let mut bad_riff = fs::read(&vocals).unwrap();
+        let oversized_riff = (bad_riff.len() as u32) + 64;
+        bad_riff[4..8].copy_from_slice(&oversized_riff.to_le_bytes());
+        fs::write(&vocals, &bad_riff).unwrap();
+        assert!(validate_staged_stems(&dir, &partial, stems).is_err());
+
+        // Unpatched RIFF chunk size (0) is rejected.
+        bad_riff[4..8].copy_from_slice(&0u32.to_le_bytes());
+        fs::write(&vocals, &bad_riff).unwrap();
+        assert!(validate_staged_stems(&dir, &partial, stems).is_err());
+
+        // Truncated payload with fewer frames than mix is also rejected.
+        write_working(&vocals, &samples).unwrap();
+        let mut truncated = fs::read(&vocals).unwrap();
+        truncated.truncate(truncated.len() - 32);
+        fs::write(&vocals, truncated).unwrap();
+        assert!(validate_staged_stems(&dir, &partial, stems).is_err());
+
+        // Truncated mix.wav (declared size exceeds file length) is rejected.
+        write_working(&vocals, &samples).unwrap();
+        let mut mix_bytes = fs::read(dir.join("mix.wav")).unwrap();
+        let mix_size_off = mix_bytes.len() - samples.len() * 4 - 4;
+        mix_bytes[mix_size_off..mix_size_off + 4]
+            .copy_from_slice(&declared_plus_one_frame.to_le_bytes());
+        fs::write(dir.join("mix.wav"), &mix_bytes).unwrap();
+        assert!(validate_staged_stems(&dir, &partial, stems).is_err());
+
+        // Corrupt mix.wav is rejected.
+        fs::write(dir.join("mix.wav"), b"not a wav").unwrap();
+        assert!(validate_staged_stems(&dir, &partial, stems).is_err());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn prepare_drag_prunes_stale_folders_keeps_fresh_and_current_and_resplit_clears_drag() {
+        let app = TestApp::new();
+        let samples = vec![0.1f32; 512]; // 256 stereo frames
+        let stale_id = app.insert_ready_session("Stale Song", &samples);
+        let fresh_id = app.insert_ready_session("Fresh Song", &samples);
+        let current_id = app.insert_ready_session("Current Song", &samples);
+
+        let stale_drag = PathBuf::from(
+            app.core
+                .prepare_drag(&stale_id, &[StemId::Vocals])
+                .unwrap()
+                .pop()
+                .unwrap(),
+        );
+        let fresh_drag = PathBuf::from(
+            app.core
+                .prepare_drag(&fresh_id, &[StemId::Vocals])
+                .unwrap()
+                .pop()
+                .unwrap(),
+        );
+        let current_drag = PathBuf::from(
+            app.core
+                .prepare_drag(&current_id, &[StemId::Vocals])
+                .unwrap()
+                .pop()
+                .unwrap(),
+        );
+
+        let old_time = SystemTime::now() - (DRAG_STALE_AFTER + Duration::from_secs(60));
+        // Backdate stale session's drag file, generation dir, and session folder
+        // beyond `DRAG_STALE_AFTER`.
+        set_path_mtime(&stale_drag, old_time);
+        set_path_mtime(stale_drag.parent().unwrap(), old_time);
+        set_path_mtime(&app.core.paths.drag_dir.join(&stale_id), old_time);
+        // Backdate current session's drag folder and an extra sibling file too:
+        // current session's folder must never be pruned by prepare_drag.
+        let current_dir = app.core.paths.drag_dir.join(&current_id);
+        let current_gen_dir = current_drag.parent().unwrap().to_path_buf();
+        let current_sentinel = current_gen_dir.join("other-stem.wav");
+        fs::write(&current_sentinel, b"keep").unwrap();
+        set_path_mtime(&current_drag, old_time);
+        set_path_mtime(&current_sentinel, old_time);
+        set_path_mtime(&current_gen_dir, old_time);
+        set_path_mtime(&current_dir, old_time);
+        // Another folder whose directory is old but contains a fresh file must be kept.
+        let mixed_dir = app.core.paths.drag_dir.join(util::new_session_id());
+        fs::create_dir_all(&mixed_dir).unwrap();
+        fs::write(mixed_dir.join("recent.wav"), b"fresh").unwrap();
+        set_path_mtime(&mixed_dir, old_time);
+
+        let again = app
+            .core
+            .prepare_drag(&current_id, &[StemId::Vocals])
+            .unwrap();
+        assert_eq!(again.len(), 1);
+        assert!(
+            !app.core.paths.drag_dir.join(&stale_id).exists(),
+            "stale drag folder should be pruned"
+        );
+        assert!(
+            !lock(&app.core.handed_out).contains(&stale_drag),
+            "pruned drag path should be removed from handed_out"
+        );
+        assert!(
+            app.core
+                .check_drag_paths(std::slice::from_ref(&stale_drag))
+                .is_err()
+        );
+        assert!(
+            fresh_drag.is_file(),
+            "fresh other-session drag folder should be kept"
+        );
+        assert!(lock(&app.core.handed_out).contains(&fresh_drag));
+        assert!(
+            app.core
+                .check_drag_paths(std::slice::from_ref(&fresh_drag))
+                .is_ok()
+        );
+        assert!(
+            mixed_dir.is_dir(),
+            "folder with a fresh file should not be pruned"
+        );
+        assert!(
+            current_drag.is_file() && current_sentinel.is_file(),
+            "current session drag folder should not be pruned"
+        );
+        assert!(lock(&app.core.handed_out).contains(&current_drag));
+        assert!(
+            app.core
+                .check_drag_paths(std::slice::from_ref(&current_drag))
+                .is_ok()
+        );
+
+        // Freshness check recopies when source stem changes size or becomes newer.
+        let current_src = stem_path(&app.core.library.dir(&current_id).unwrap(), StemId::Vocals);
+        let bigger = vec![0.2f32; 1024];
+        write_working(&current_src, &bigger).unwrap();
+        app.core
+            .prepare_drag(&current_id, &[StemId::Vocals])
+            .unwrap();
+        assert_eq!(
+            fs::read(&current_drag).unwrap(),
+            fs::read(&current_src).unwrap()
+        );
+
+        let same_size_newer = vec![0.3f32; 1024];
+        write_working(&current_src, &same_size_newer).unwrap();
+        set_path_mtime(&current_src, SystemTime::now() + Duration::from_secs(10));
+        app.core
+            .prepare_drag(&current_id, &[StemId::Vocals])
+            .unwrap();
+        assert_eq!(
+            fs::read(&current_drag).unwrap(),
+            fs::read(&current_src).unwrap()
+        );
+
+        // Re-splitting revokes prior drag authorization and advances generation
+        // while keeping the recent prior-generation files on disk throughout
+        // the retention window (so DAWs referencing them by path stay intact).
+        let pre_resplit_bytes = fs::read(&current_drag).unwrap();
+        app.core
+            .split_inner(
+                &SplitJob {
+                    session_id: current_id.clone(),
+                    options: SplitOptions {
+                        mode: SplitMode::Vocals,
+                        quality: Quality::Fast,
+                    },
+                    accept_restricted: false,
+                },
+                &CancelToken::new(),
+            )
+            .unwrap();
+        assert!(
+            current_drag.is_file(),
+            "re-split should retain recent prior-generation drag files for DAWs"
+        );
+        assert_eq!(
+            fs::read(&current_drag).unwrap(),
+            pre_resplit_bytes,
+            "prior-generation drag file should remain unmodified after re-split"
+        );
+        assert!(
+            !lock(&app.core.handed_out).contains(&current_drag),
+            "re-split should revoke prior-generation paths from handed_out"
+        );
+        assert!(
+            app.core
+                .check_drag_paths(std::slice::from_ref(&current_drag))
+                .is_err()
+        );
+
+        // Even with a fresh prior-generation copy matching the new stem's byte
+        // length and having a newer mtime, prepare_drag must emit a fresh
+        // generation path with the new audio and keep the recent prior
+        // generation on disk until it ages past `DRAG_STALE_AFTER`.
+        let new_src = stem_path(&app.core.library.dir(&current_id).unwrap(), StemId::Vocals);
+        let new_bytes = fs::read(&new_src).unwrap();
+        let stale_payload = vec![0xAAu8; new_bytes.len()];
+        fs::write(&current_drag, &stale_payload).unwrap();
+        set_path_mtime(&current_drag, SystemTime::now() + Duration::from_secs(60));
+        set_path_mtime(&current_gen_dir, SystemTime::now());
+
+        let next_drag = PathBuf::from(
+            app.core
+                .prepare_drag(&current_id, &[StemId::Vocals])
+                .unwrap()
+                .pop()
+                .unwrap(),
+        );
+        assert_ne!(
+            next_drag, current_drag,
+            "re-split must move drag copies to a fresh generation directory"
+        );
+        assert_eq!(
+            fs::read(&next_drag).unwrap(),
+            new_bytes,
+            "prepare_drag must serve the new split audio, never the prior generation copy"
+        );
+        assert!(
+            current_gen_dir.is_dir(),
+            "recent prior generation directory should be retained until DRAG_STALE_AFTER"
+        );
+
+        // Once the older generation ages past `DRAG_STALE_AFTER`, prepare_drag prunes it.
+        set_path_mtime(&current_drag, old_time);
+        set_path_mtime(&current_sentinel, old_time);
+        set_path_mtime(&current_gen_dir, old_time);
+        app.core
+            .prepare_drag(&current_id, &[StemId::Vocals])
+            .unwrap();
+        assert!(
+            !current_gen_dir.exists(),
+            "stale prior generation directory should be age-pruned by prepare_drag"
+        );
+    }
 }
