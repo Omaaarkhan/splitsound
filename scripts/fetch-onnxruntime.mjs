@@ -38,11 +38,10 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  closeSync, copyFileSync, createWriteStream, existsSync, mkdirSync, openSync, readFileSync,
+  closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync,
   readSync, renameSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { finished } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { inflateRawSync } from "node:zlib";
 
@@ -56,6 +55,9 @@ const PACKAGE = {
 };
 
 const ALLOWED_HOSTS = new Set(["api.nuget.org", "globalcdn.nuget.org"]);
+
+const ATTEMPTS = 3;
+const ATTEMPT_TIMEOUT_MS = 10 * 60 * 1000;
 
 // entry: path inside the package. out: the name the app loads.
 const TARGETS = {
@@ -116,44 +118,81 @@ function sha256(buffer) {
   return createHash("sha256").update(buffer).digest("hex");
 }
 
-/** Downloads the package to `path`, refusing anything that is not the pinned file. */
+/** A failed download that is worth another attempt: the network, not the file. */
+class TransientError extends Error {}
+
+/** Downloads the package to `path`, trying again when the network lets it down. */
 async function download(path) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await downloadOnce(path);
+      return;
+    } catch (error) {
+      rmSync(`${path}.partial`, { force: true });
+      if (!(error instanceof TransientError) || attempt === ATTEMPTS) fail(error.message);
+      const seconds = 5 * attempt;
+      console.error(`fetch-onnxruntime: ${error.message}; trying again in ${seconds} s`);
+      await new Promise((resume) => setTimeout(resume, seconds * 1000));
+    }
+  }
+}
+
+/** One attempt at the download, refusing anything that is not the pinned file. */
+async function downloadOnce(path) {
+  // Covers the whole attempt, so a stalled connection cannot hang a build.
+  const signal = AbortSignal.timeout(ATTEMPT_TIMEOUT_MS);
+  const network = (error) => new TransientError(`download failed: ${error.cause?.message ?? error.message}`);
+
   let url = PACKAGE.url;
   let response;
   for (let hop = 0; ; hop += 1) {
     const { protocol, hostname } = new URL(url);
-    if (protocol !== "https:" || !ALLOWED_HOSTS.has(hostname)) fail(`refusing to download from ${url}`);
-    response = await fetch(url, { redirect: "manual" });
+    if (protocol !== "https:" || !ALLOWED_HOSTS.has(hostname)) throw new Error(`refusing to download from ${url}`);
+    try {
+      response = await fetch(url, { redirect: "manual", signal });
+    } catch (error) {
+      throw network(error);
+    }
     if (response.status >= 300 && response.status < 400 && response.headers.has("location")) {
-      if (hop >= 5) fail("too many redirects");
+      if (hop >= 5) throw new Error("too many redirects");
       url = new URL(response.headers.get("location"), url).href;
       continue;
     }
     break;
   }
-  if (!response.ok || !response.body) fail(`download failed: HTTP ${response.status}`);
+  if (!response.ok || !response.body) {
+    const message = `download failed: HTTP ${response.status}`;
+    const temporary = response.status >= 500 || response.status === 408 || response.status === 429;
+    throw temporary ? new TransientError(message) : new Error(message);
+  }
 
   const partial = `${path}.partial`;
-  const file = createWriteStream(partial);
+  const file = openSync(partial, "w");
   const hash = createHash("sha512");
   let bytes = 0;
-  for await (const chunk of response.body) {
-    bytes += chunk.length;
-    if (bytes > PACKAGE.bytes) {
-      file.destroy();
-      rmSync(partial, { force: true });
-      fail(`the package is larger than the expected ${PACKAGE.bytes} bytes`);
+  try {
+    const chunks = response.body[Symbol.asyncIterator]();
+    for (;;) {
+      let next;
+      try {
+        next = await chunks.next();
+      } catch (error) {
+        throw network(error);
+      }
+      if (next.done) break;
+      bytes += next.value.length;
+      if (bytes > PACKAGE.bytes) throw new Error(`the package is larger than the expected ${PACKAGE.bytes} bytes`);
+      hash.update(next.value);
+      writeFileSync(file, next.value);
     }
-    hash.update(chunk);
-    if (!file.write(chunk)) await new Promise((resume) => file.once("drain", resume));
+  } finally {
+    closeSync(file);
   }
-  file.end();
-  await finished(file);
 
   const digest = hash.digest("base64");
-  if (bytes !== PACKAGE.bytes || digest !== PACKAGE.sha512) {
-    rmSync(partial, { force: true });
-    fail(`the package does not match its pin (got ${bytes} bytes, sha512 ${digest})`);
+  if (bytes < PACKAGE.bytes) throw new TransientError(`the download ended after ${bytes} of ${PACKAGE.bytes} bytes`);
+  if (digest !== PACKAGE.sha512) {
+    throw new Error(`the package does not match its pin (got ${bytes} bytes, sha512 ${digest})`);
   }
   renameSync(partial, path);
 }
