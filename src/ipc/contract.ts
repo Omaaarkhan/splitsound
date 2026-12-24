@@ -175,7 +175,11 @@ export interface Session {
   split: SplitSummary | null;
   /** Empty until status is `ready`. In lane order. */
   stems: StemInfo[];
-  /** Plain-language reason when status is `failed`. */
+  /**
+   * Plain-language reason when status is `failed`. Also set while status is
+   * `ready` when a later split of the same song failed and its earlier stems
+   * were kept. Cleared when a split is queued.
+   */
   error: string | null;
 }
 
@@ -339,7 +343,7 @@ export interface ModelDownloadProgress {
 export interface Settings {
   defaultQuality: Quality;
   exportFormat: ExportFormat;
-  /** Last folder stems were exported to. */
+  /** Last folder stems were exported to. Null until the first export: use `AppInfo.defaultExportDir`. */
   exportDir: string | null;
   /** `auto` picks the fastest option that works on this machine. */
   acceleration: "auto" | "cpu" | "gpu";
@@ -357,6 +361,12 @@ export interface AppInfo {
   cpuThreads: number;
   modelsDir: string;
   libraryDir: string;
+  /**
+   * Folder offered for the first export (a "SplitSound" folder in the user's
+   * music folder). `export_stems` creates it if needed. Null when the system
+   * has no usable folder, in which case the user has to choose one.
+   */
+  defaultExportDir: string | null;
   /** Bytes used by all sessions. */
   libraryBytes: number;
 }
@@ -447,6 +457,11 @@ export interface Commands {
     result: ExportResult;
   };
   /**
+   * Cancels the running export, if any. `export_stems` then rejects with
+   * `cancelled` and leaves none of its files behind.
+   */
+  cancel_export: { args: Record<string, never>; result: null };
+  /**
    * Makes sure well-named files exist for dragging out of the window
    * ("Song title (Vocals).wav") and returns their paths, in the order asked.
    */
@@ -459,10 +474,18 @@ export interface Commands {
   list_models: { args: Record<string, never>; result: ModelStatus[] };
   /** Rejects with `terms_required` if a listed model is `restricted` and `acceptRestricted` is not true. */
   download_models: { args: { modelIds: string[]; acceptRestricted?: boolean }; result: null };
+  /** Cancels every model download, including one started by an instrument scan or a split. */
   cancel_model_downloads: { args: Record<string, never>; result: null };
   remove_model: { args: { modelId: string }; result: null };
-  /** Installs model files the user downloaded by hand. Returns the ids that were recognised. */
-  import_model_files: { args: { paths: string[] }; result: string[] };
+  /**
+   * Installs model files the user downloaded by hand. Returns the ids that were
+   * recognised. Rejects with `terms_required` if one of them is `restricted` and
+   * `acceptRestricted` is not true; the other files are installed all the same.
+   */
+  import_model_files: {
+    args: { paths: string[]; acceptRestricted?: boolean };
+    result: string[];
+  };
 
   /* Settings and system */
   get_settings: { args: Record<string, never>; result: Settings };
