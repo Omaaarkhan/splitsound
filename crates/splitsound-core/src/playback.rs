@@ -96,7 +96,22 @@ pub mod resample {
             self.in_rate == self.out_rate
         }
 
-        /// Forgets all history (after a device change).
+        /// Output frames needed to play out the input pulled so far. The
+        /// converter reads ahead of what it outputs, so when the source stops,
+        /// its last few milliseconds only come out if this many more frames
+        /// are processed with silence as input. Zero when the rates are equal.
+        pub fn pending_frames(&self) -> usize {
+            if self.is_passthrough() {
+                return 0;
+            }
+            // The kernel reaches `HALF - 1` frames back, so an output frame
+            // hears buffered input until it is that far past the last one.
+            let input = (self.hist_l.len() + HALF - 1) as f64 - self.pos;
+            (input / self.step).ceil().max(0.0) as usize
+        }
+
+        /// Forgets all history (after a device change, or once the source has
+        /// stopped and been played out).
         pub fn reset(&mut self) {
             self.hist_l.clear();
             self.hist_r.clear();
