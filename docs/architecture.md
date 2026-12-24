@@ -90,7 +90,10 @@ The app opens files from the internet (songs) and downloads large binaries
 is accepted only if it comes over HTTPS, is no larger than the manifest says,
 and its SHA-256 matches, both for the compressed file and for the decompressed
 ONNX file. Decompression is bounded by the expected size. Installation is
-write-to-temp then rename. The digest is checked again when a model is loaded.
+write-to-temp then rename. A broken connection is resumed where it stopped,
+and the size limit and the digest cover the file as a whole, not its parts.
+The digest is checked again when a model is loaded; a file that fails is
+deleted, so that it can be downloaded again.
 Files the user imports by hand are accepted only if they match a pinned
 digest. There is no way to load an arbitrary model.
 
