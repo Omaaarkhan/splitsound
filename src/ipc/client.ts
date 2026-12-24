@@ -4,8 +4,11 @@ import type { CommandName, Commands, EventName, Events, SourceId, SplitProgress 
 
 declare const __ENABLE_MOCK__: boolean | undefined;
 
-/** False in the packaged app, where the mock and its demo data are left out of the bundle. */
-export const ENABLE_MOCK = typeof __ENABLE_MOCK__ !== "undefined" ? __ENABLE_MOCK__ : true;
+/**
+ * False in the packaged app. The bundler only leaves the mock and its demo data out if
+ * every import of it is behind this check in this file.
+ */
+const ENABLE_MOCK = typeof __ENABLE_MOCK__ !== "undefined" ? __ENABLE_MOCK__ : true;
 
 export type UnlistenFn = () => void;
 
@@ -43,6 +46,15 @@ async function createMockTransport(): Promise<IpcTransport> {
   }
   const mod = await import("./mock/index");
   return mod.getMockBackend();
+}
+
+/** The browser's stand-in for the folder dialog. */
+export async function pickMockDirectory(current: string | null): Promise<string | null> {
+  if (!ENABLE_MOCK) {
+    return null;
+  }
+  const mod = await import("./mock/index");
+  return mod.pickMockDirectory(current);
 }
 
 export function getTransport(): Promise<IpcTransport> {

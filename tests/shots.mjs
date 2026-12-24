@@ -38,6 +38,7 @@ const SCENES = [
   { name: "consent", width: 1240, height: 800 },
   { name: "scan-downloading", width: 1240, height: 800 },
   { name: "scan-unavailable", width: 1240, height: 800 },
+  { name: "split-again", width: 1240, height: 800 },
   { name: "splitting", width: 1240, height: 800 },
   { name: "ready", width: 1240, height: 800 },
   { name: "ready-solo", width: 1240, height: 800 },
@@ -92,6 +93,8 @@ async function main() {
       const context = await browser.newContext({
         viewport: { width: entry.width, height: entry.height },
         deviceScaleFactor: 2,
+        // Dates in the library follow the local time zone, so it has to be the same everywhere.
+        timezoneId: "UTC",
       });
       const page = await context.newPage();
 

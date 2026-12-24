@@ -1,6 +1,6 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen } from "@tauri-apps/api/event";
-import { ENABLE_MOCK, isTauriRuntime, type UnlistenFn } from "./client";
+import { isTauriRuntime, pickMockDirectory, type UnlistenFn } from "./client";
 import { AUDIO_EXTENSIONS } from "../utils/stems";
 
 interface DialogOpenOptions {
@@ -59,8 +59,6 @@ export async function pickDirectory(defaultPath?: string | null): Promise<string
     return null;
   }
 
-  if (!ENABLE_MOCK) return null;
-  const { pickMockDirectory } = await import("./mock/index");
   return pickMockDirectory(defaultPath ?? null);
 }
 
