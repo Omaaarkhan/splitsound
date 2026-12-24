@@ -44,6 +44,7 @@ const SCENES = [
   { name: "ready-solo", width: 1240, height: 800 },
   { name: "loop", width: 1240, height: 800 },
   { name: "export", width: 1240, height: 800 },
+  { name: "export-mix", width: 1240, height: 800 },
   { name: "settings", width: 1240, height: 800 },
   { name: "update", width: 1240, height: 800 },
   { name: "error", width: 1240, height: 800 },

@@ -48,6 +48,7 @@ export type MockScene =
   | "ready-solo"
   | "loop"
   | "export"
+  | "export-mix"
   | "split-again"
   | "settings"
   | "update"
@@ -311,7 +312,7 @@ export function createMockBackend(opts: MockBackendOptions = {}): MockBackend {
   } else if (scene === "loop") {
     applyReadyPlaybackSnapshot(false);
     playback.loop = { startSec: 52, endSec: 128 };
-  } else if (scene === "ready-solo") {
+  } else if (scene === "ready-solo" || scene === "export-mix") {
     applyReadyPlaybackSnapshot(true);
   } else if (
     scene === "imported" ||

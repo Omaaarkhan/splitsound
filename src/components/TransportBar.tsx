@@ -163,13 +163,13 @@ export const TransportBar = memo(function TransportBar({
           type="button"
           className="primary-btn"
           onClick={onOpenExport}
-          {...tip("Export stems", {
-            detail: "Save individual stems or a custom mixdown as WAV, FLAC, or MP3.",
+          {...tip("Export", {
+            detail: "Save the mix you hear, or each stem on its own, as WAV, FLAC or MP3.",
             shortcut: formatModShortcut(platform, "E"),
             placement: "top",
           })}
         >
-          Export stems
+          Export
         </button>
       ) : null}
     </footer>

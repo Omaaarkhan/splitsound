@@ -91,7 +91,7 @@ Minimum window 980 x 640.
 +----------------------+---------------------------------------------------+
 | [Piano/] None heard in this song   (collapsed, 40px)                     |
 +----------------------+---------------------------------------------------+
-| [>]  1:24.3 / 3:51   [Loop] [Hear original]      Master --o-- [Export stems] |
+| [>]  1:24.3 / 3:51   [Loop] [Hear original]      Master --o-- [Export]       |
 +--------------------------------------------------------------------------+
 ```
 
@@ -178,7 +178,7 @@ Strip, top to bottom:
 set to the ones the song was split with. The strip head reads "Split again
 with other settings". Above the primary button, now "Split again", one line:
 "Your current stems are kept until the new split is finished." Below it a
-plain key, "Back to stems". "Export stems" is hidden meanwhile, so that there
+plain key, "Back to stems". "Export" is hidden meanwhile, so that there
 is one bright key.
 
 Cancelling the new split goes back to the stems. If it fails, the stems are
@@ -243,7 +243,7 @@ lane.
 Dragging a tape label out of the window drags that stem's audio file, so it
 can be dropped into a DAW or a folder. The label lifts slightly (2px up) on
 hover to hint at it; the tooltip says "Drag into a DAW or folder". Dragging
-needs a mouse, so the label takes no keyboard focus: "Export stems" is the way
+needs a mouse, so the label takes no keyboard focus: "Export" is the way
 to the same files from the keyboard.
 
 Dragging a label out carries a picture of that strip of tape with it.
@@ -260,22 +260,31 @@ Transport, left to right: Play/Pause (58 x 42 raised key, solid glyph), the
 time (27px, 88% width, tabular) with the total after it in `--ink-3`, "Loop"
 (latching; with no section marked it loops the whole song), "Hear original"
 (latching; while lit you hear the untouched song), then on the right the
-master fader and the primary button "Export stems".
+master fader and the primary button "Export".
 
 ### Export
 
 A panel (4px radius, `--plate` with a 1px `--well-deep` outline, over a
-dimmed window). Title "Export stems". A checklist of the stems as tape
-strips with checkboxes (absent stems unchecked); a format menu (WAV 24-bit,
-WAV 16-bit, WAV 32-bit float, FLAC, MP3); a checkbox "Also export one file
-with these stems mixed at the current levels"; the destination folder with a
-"Change" key; and the buttons "Cancel" and "Export 5 files" (the number
-follows the selection). Afterwards a notice at the bottom of the window:
+dimmed window). Title "Export". Two keys side by side choose what to export:
+
+- "What you hear": one file with the mutes, solos and levels of the mixer, so
+  muting the vocals gives an instrumental. The stems are listed as tape strips.
+  One that is left out is dimmed and says why ("Muted", "Not soloed"), and one
+  whose fader was moved shows its level. The button reads "Export the mix".
+- "Separate stems": a checklist of the stems as tape strips with checkboxes
+  (absent stems unchecked), and a checkbox "Also export one file with these
+  stems mixed at the current levels". The button reads "Export 5 files" (the
+  number follows the selection).
+
+The panel starts on "What you hear" when a stem was muted, soloed or had its
+fader moved, and on "Separate stems" otherwise. Below come a format menu (WAV
+24-bit, WAV 16-bit, WAV 32-bit float, FLAC, MP3), the destination folder with a
+"Change" key, and "Cancel". Afterwards a notice at the bottom of the window:
 "Exported 5 files" with the action "Show in folder", which selects the first
 of them.
 
-- With no stem chosen the checkbox reads "Export one file with all stems mixed
-  at the current levels", and the mix can be exported on its own.
+- If every stem is silent there is no mix to export, and the panel says so. A
+  master level other than 0 dB gets a line of its own, because it applies too.
 - The folder starts as the last one used, or else SplitSound's folder in the
   user's music folder. If there is neither, the field says "No folder chosen",
   the key says "Choose a folder", and nothing can be exported until one is.
@@ -297,8 +306,8 @@ Same panel style, sections separated by hairlines:
 ## Words
 
 Plain verbs, sentence case, no exclamation marks, no "please", no "oops".
-An action keeps its name all the way through: the button says "Export
-stems", the panel is titled "Export stems", the notice says "Exported".
+An action keeps its name all the way through: the button says "Export",
+the panel is titled "Export", the notice says "Exported".
 
 | Situation | Text |
 | --- | --- |

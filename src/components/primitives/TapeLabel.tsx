@@ -36,7 +36,7 @@ export function TapeLabel({
   }
 
   // Dragging needs a pointer, so the label is not a control for the keyboard or a screen
-  // reader. "Export stems" does the same job there.
+  // reader. "Export" does the same job there.
   const handleDragStart = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     onStartDragOut?.();

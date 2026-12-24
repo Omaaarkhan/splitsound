@@ -15,6 +15,7 @@ const VALID_SCENES = new Set<MockScene>([
   "ready-solo",
   "loop",
   "export",
+  "export-mix",
   "split-again",
   "settings",
   "update",

@@ -512,6 +512,7 @@ export async function bootstrapApp(): Promise<UnlistenFn> {
       scene === "ready-solo" ||
       scene === "loop" ||
       scene === "export" ||
+      scene === "export-mix" ||
       scene === "split-again" ||
       scene === "settings" ||
       scene === "update"
@@ -521,7 +522,7 @@ export async function bootstrapApp(): Promise<UnlistenFn> {
       if (initialLevels) {
         seedPlaybackLevels(initialLevels);
       }
-      if (scene === "export") {
+      if (scene === "export" || scene === "export-mix") {
         openPanel({ type: "export" });
       } else if (scene === "split-again") {
         openSplitChoices();

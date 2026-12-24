@@ -1,18 +1,36 @@
 import { useMemo, useState } from "react";
 import type { ExportFormat, Session, StemId } from "../ipc/contract";
 import { pickDirectory } from "../ipc/platform";
-import { useStore } from "../stores/createStore";
+import { useShallowStore, useStore } from "../stores/createStore";
 import { cancelExport, exportStore, startExport } from "../stores/exportStore";
+import { playbackStore } from "../stores/playbackStore";
 import { settingsStore } from "../stores/settingsStore";
 import { reportErrors } from "../stores/uiStore";
-import { countFiles, joinNames } from "../utils/format";
+import { countFiles, formatDb, joinNames } from "../utils/format";
+import { describeMix, isMixChanged } from "../utils/mix";
 import { clippedStemNames, EXPORT_FORMATS, sortStemsForDisplay } from "../utils/stems";
 import { Checkbox } from "../components/primitives/Checkbox";
 import { DialogPanel } from "../components/primitives/DialogPanel";
+import { RadioGroup } from "../components/primitives/RadioGroup";
 import { SelectMenu } from "../components/primitives/SelectMenu";
 import { TapeLabel } from "../components/primitives/TapeLabel";
 import { tip } from "../components/primitives/Tooltip";
 import "./ExportPanel.css";
+
+type ExportContent = "mix" | "stems";
+
+const EXPORT_CONTENTS: readonly { value: ExportContent; label: string; detail: string }[] = [
+  {
+    value: "mix",
+    label: "What you hear",
+    detail: "One file with your mutes, solos and levels. Mute the vocals to get an instrumental.",
+  },
+  {
+    value: "stems",
+    label: "Separate stems",
+    detail: "One file for each stem, at its original level.",
+  },
+];
 
 interface ExportPanelProps {
   session: Session;
@@ -22,8 +40,24 @@ interface ExportPanelProps {
 export function ExportPanel({ session, onClose }: ExportPanelProps) {
   const { settings, appInfo } = useStore(settingsStore);
   const { running } = useStore(exportStore);
+  const { loadedSessionId, loadedChannels, loadedMasterDb, source } = useShallowStore(
+    playbackStore,
+    (s) => ({
+      loadedSessionId: s.playback.sessionId,
+      loadedChannels: s.playback.channels,
+      loadedMasterDb: s.playback.masterGainDb,
+      source: s.playback.source,
+    }),
+  );
+  const isLoaded = loadedSessionId === session.id;
+  const channels = isLoaded ? loadedChannels : [];
+  const masterDb = isLoaded ? loadedMasterDb : 0;
   const orderedStems = useMemo(() => sortStemsForDisplay(session.stems), [session.stems]);
 
+  // Someone who has just muted or soloed something most likely wants that mix.
+  const [content, setContent] = useState<ExportContent>(() =>
+    isMixChanged(orderedStems, channels) ? "mix" : "stems",
+  );
   const [selected, setSelected] = useState<Set<StemId>>(
     () => new Set(orderedStems.filter((s) => s.present).map((s) => s.id)),
   );
@@ -36,8 +70,13 @@ export function ExportPanel({ session, onClose }: ExportPanelProps) {
   const exporting = running?.sessionId === session.id;
   const cancelling = exporting && running.cancelling;
   const otherSongExporting = running !== null && !exporting;
-  const clippedNames = clippedStemNames(orderedStems, selected, format);
-  const fileCount = selected.size + (includeMixdown ? 1 : 0);
+  const exportsMix = content === "mix";
+  const mixLines = describeMix(orderedStems, channels);
+  const isMixSilent = mixLines.length > 0 && !mixLines.some((line) => line.heard);
+  const clippedNames = exportsMix ? [] : clippedStemNames(orderedStems, selected, format);
+  const addsMixFile = includeMixdown && selected.size > 0;
+  const fileCount = selected.size + (addsMixFile ? 1 : 0);
+  const hasContent = exportsMix ? !isMixSilent : fileCount > 0;
 
   const toggleStem = (id: StemId, checked: boolean) => {
     setSelected((prev) => {
@@ -56,9 +95,14 @@ export function ExportPanel({ session, onClose }: ExportPanelProps) {
   };
 
   const handleExport = () => {
-    if (fileCount === 0 || destinationDir === null) return;
+    if (!hasContent || destinationDir === null) return;
+    if (exportsMix) {
+      // Without chosen stems the mix holds all of them, as the mixer has them now.
+      void startExport(session.id, { stemIds: [], format, destinationDir, includeMixdown: true });
+      return;
+    }
     const stemIds = orderedStems.filter((s) => selected.has(s.id)).map((s) => s.id);
-    void startExport(session.id, { stemIds, format, destinationDir, includeMixdown });
+    void startExport(session.id, { stemIds, format, destinationDir, includeMixdown: addsMixFile });
   };
 
   const handleCancel = () => {
@@ -69,13 +113,14 @@ export function ExportPanel({ session, onClose }: ExportPanelProps) {
     }
   };
 
-  let exportLabel = "Export stems";
+  let exportLabel = "Export";
   if (exporting) exportLabel = "Exporting";
+  else if (exportsMix) exportLabel = "Export the mix";
   else if (fileCount > 0) exportLabel = `Export ${countFiles(fileCount)}`;
 
   return (
     <DialogPanel
-      title="Export stems"
+      title="Export"
       onClose={handleCancel}
       closeOnBackdrop={!exporting}
       footer={
@@ -91,7 +136,7 @@ export function ExportPanel({ session, onClose }: ExportPanelProps) {
           <button
             type="button"
             className="primary-btn"
-            disabled={fileCount === 0 || destinationDir === null || running !== null}
+            disabled={!hasContent || destinationDir === null || running !== null}
             onClick={handleExport}
           >
             {exportLabel}
@@ -100,24 +145,80 @@ export function ExportPanel({ session, onClose }: ExportPanelProps) {
       }
     >
       <div className="export-form">
-        <div className="export-group">
-          <span className="export-group__label">Stems</span>
-          <ul className="export-stems">
-            {orderedStems.map((stem) => {
-              const checked = selected.has(stem.id);
-              return (
-                <li key={stem.id} className="export-stem-row">
-                  <Checkbox checked={checked} onChange={(next) => toggleStem(stem.id, next)}>
-                    <TapeLabel stemId={stem.id} size={stem.present ? "compact" : "absent"} />
-                  </Checkbox>
-                  {!stem.present ? (
-                    <span className="export-stem-row__absent">None heard in this song</span>
+        <RadioGroup className="export-content" label="What to export">
+          {EXPORT_CONTENTS.map(({ value, label, detail }) => {
+            const active = content === value;
+            return (
+              <button
+                key={value}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                tabIndex={active ? 0 : -1}
+                className={active ? "console-key console-key--selected" : "console-key"}
+                onClick={() => setContent(value)}
+                {...tip(label, { detail, placement: "bottom" })}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </RadioGroup>
+
+        {exportsMix ? (
+          <div className="export-group">
+            <span className="export-group__label">In the mix</span>
+            <ul className="export-stems">
+              {mixLines.map((line) => (
+                <li key={line.id} className="export-stem-row">
+                  <TapeLabel stemId={line.id} size={line.heard ? "compact" : "absent"} />
+                  {line.note !== null ? (
+                    <span className="export-stem-row__note">{line.note}</span>
                   ) : null}
                 </li>
-              );
-            })}
-          </ul>
-        </div>
+              ))}
+            </ul>
+            {isMixSilent ? (
+              <p className="export-note" role="status">
+                Nothing can be heard, so there is no mix to export. Unmute a stem first.
+              </p>
+            ) : null}
+            {!isMixSilent && masterDb !== 0 ? (
+              <p className="export-note">
+                The master level, {formatDb(masterDb)} dB, applies to the whole file.
+              </p>
+            ) : null}
+            {source === "original" && isLoaded ? (
+              <p className="export-note">
+                You are hearing the original song. This exports your stems, not the original.
+              </p>
+            ) : null}
+          </div>
+        ) : (
+          <div className="export-group">
+            <span className="export-group__label">Stems</span>
+            <ul className="export-stems">
+              {orderedStems.map((stem) => {
+                const checked = selected.has(stem.id);
+                return (
+                  <li key={stem.id} className="export-stem-row">
+                    <Checkbox checked={checked} onChange={(next) => toggleStem(stem.id, next)}>
+                      <TapeLabel stemId={stem.id} size={stem.present ? "compact" : "absent"} />
+                    </Checkbox>
+                    {!stem.present ? (
+                      <span className="export-stem-row__note">None heard in this song</span>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+            {selected.size > 0 ? (
+              <Checkbox checked={includeMixdown} onChange={setIncludeMixdown}>
+                Also export one file with these stems mixed at the current levels
+              </Checkbox>
+            ) : null}
+          </div>
+        )}
 
         <div className="export-row">
           <span
@@ -143,19 +244,6 @@ export function ExportPanel({ session, onClose }: ExportPanelProps) {
             clipped. WAV 32-bit float keeps them.
           </p>
         ) : null}
-
-        <Checkbox
-          checked={includeMixdown}
-          onChange={setIncludeMixdown}
-          tooltip={tip("Custom mixdown", {
-            detail: "Saves one combined file using your current solo, mute, and volume faders.",
-            placement: "top",
-          })}
-        >
-          {selected.size > 0
-            ? "Also export one file with these stems mixed at the current levels"
-            : "Export one file with all stems mixed at the current levels"}
-        </Checkbox>
 
         <div className="export-group">
           <span className="export-group__label">Destination folder</span>
