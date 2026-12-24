@@ -1,5 +1,5 @@
 //! Asks before the window closes, and the app with it, while a split or an
-//! export is still running.
+//! export is still running. On macOS, Quit in the app menu asks as well.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,8 +11,53 @@ use crate::app::AppCore;
 
 const QUIT: &str = "Quit";
 
+#[cfg(target_os = "macos")]
+const QUIT_ITEM: &str = "quit";
+
 /// Set while the question is on screen, so that it is asked only once.
 static ASKING: AtomicBool = AtomicBool::new(false);
+
+/// The menu of the app, with a Quit that closes the window. The one macOS
+/// provides ends the app at once, without a way to ask first.
+#[cfg(target_os = "macos")]
+pub(crate) fn menu<R: Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<tauri::menu::Menu<R>> {
+    use tauri::menu::{Menu, MenuItem, MenuItemKind};
+
+    let menu = Menu::default(app)?;
+    let items = menu.items()?;
+    if let Some(MenuItemKind::Submenu(app_menu)) = items.first()
+        && let Some(MenuItemKind::Predefined(quit)) = app_menu.items()?.last()
+    {
+        let label = quit.text()?;
+        app_menu.remove(quit)?;
+        app_menu.append(&MenuItem::with_id(
+            app,
+            QUIT_ITEM,
+            label,
+            true,
+            Some("Cmd+Q"),
+        )?)?;
+    }
+    Ok(menu)
+}
+
+/// Quits from the menu: closes the main window, which asks if it has to.
+#[cfg(target_os = "macos")]
+pub(crate) fn on_menu_event<R: Runtime>(app: &tauri::AppHandle<R>, event: tauri::menu::MenuEvent) {
+    if event.id() != QUIT_ITEM {
+        return;
+    }
+    let Some(window) = app.get_webview_window(crate::MAIN_WINDOW) else {
+        app.exit(0);
+        return;
+    };
+    // The question is attached to the window, so that has to be visible.
+    let _ = window.unminimize();
+    if let Err(e) = window.close() {
+        log::error!("couldn't close the window: {e}");
+        app.exit(0);
+    }
+}
 
 /// Handles a request to close the main window. Without work in progress the
 /// window closes as usual.

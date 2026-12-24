@@ -84,7 +84,12 @@ pub fn run() {
     let gate_for_setup = gate.clone();
     let gate_for_load = gate.clone();
 
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .menu(closing::menu)
+        .on_menu_event(closing::on_menu_event);
+    let app = builder
         .manage(gate.clone())
         .manage(PickedPaths::default())
         // Must be first: a second launch exits before anything else starts.
