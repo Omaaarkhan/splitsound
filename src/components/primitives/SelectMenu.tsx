@@ -98,6 +98,10 @@ export function SelectMenu<T extends string | number>({
         }
         setOpen(false);
         break;
+      case "Tab":
+        // The focus moves on, and the list only listens to keys on the trigger.
+        setOpen(false);
+        break;
       case "Escape":
         e.preventDefault();
         e.stopPropagation();

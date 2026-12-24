@@ -185,7 +185,9 @@ describe("mock backend state machine", () => {
     // Up to date by default; install_update rejects when nothing found
     backend = createMockBackend({ timeScale: 0.01 });
     expect(await backend.invoke("check_for_update", {})).toBeNull();
-    await expect(backend.invoke("install_update", {})).rejects.toMatchObject<Partial<IpcError>>({
+    await expect(backend.invoke("install_update", { stopWork: false })).rejects.toMatchObject<
+      Partial<IpcError>
+    >({
       code: "not_found",
     });
 
@@ -200,7 +202,11 @@ describe("mock backend state machine", () => {
 
     const seen: { downloadedBytes: number; totalBytes: number | null }[] = [];
     await backend.listen("update:progress", (p) => seen.push(p));
-    await backend.invoke("install_update", {});
+    // A song in the library is being split, which only the user may stop.
+    await expect(backend.invoke("install_update", { stopWork: false })).rejects.toMatchObject<
+      Partial<IpcError>
+    >({ code: "busy" });
+    await backend.invoke("install_update", { stopWork: true });
     expect(seen.length).toBeGreaterThanOrEqual(4);
     expect(seen.some((p) => p.totalBytes === 40_000_000)).toBe(true);
 

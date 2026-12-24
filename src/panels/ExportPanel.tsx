@@ -6,6 +6,7 @@ import { cancelExport, exportStore, startExport } from "../stores/exportStore";
 import { playbackStore } from "../stores/playbackStore";
 import { settingsStore } from "../stores/settingsStore";
 import { reportErrors } from "../stores/uiStore";
+import { FADER_MIN_DB } from "../utils/fader";
 import { countFiles, formatDb, joinNames } from "../utils/format";
 import { describeMix, isMixChanged } from "../utils/mix";
 import { clippedStemNames, EXPORT_FORMATS, sortStemsForDisplay } from "../utils/stems";
@@ -72,7 +73,8 @@ export function ExportPanel({ session, onClose }: ExportPanelProps) {
   const otherSongExporting = running !== null && !exporting;
   const exportsMix = content === "mix";
   const mixLines = describeMix(orderedStems, channels);
-  const isMixSilent = mixLines.length > 0 && !mixLines.some((line) => line.heard);
+  const isMasterDown = masterDb <= FADER_MIN_DB;
+  const isMixSilent = isMasterDown || !mixLines.some((line) => line.heard);
   const clippedNames = exportsMix ? [] : clippedStemNames(orderedStems, selected, format);
   const addsMixFile = includeMixdown && selected.size > 0;
   const fileCount = selected.size + (addsMixFile ? 1 : 0);
@@ -180,7 +182,9 @@ export function ExportPanel({ session, onClose }: ExportPanelProps) {
             </ul>
             {isMixSilent ? (
               <p className="export-note" role="status">
-                Nothing can be heard, so there is no mix to export. Unmute a stem first.
+                {isMasterDown
+                  ? "The master level is all the way down, so there is no mix to export. Turn it up first."
+                  : "Nothing can be heard, so there is no mix to export. Unmute a stem first."}
               </p>
             ) : null}
             {!isMixSilent && masterDb !== 0 ? (

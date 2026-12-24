@@ -208,9 +208,16 @@ pub(crate) async fn export_stems(
     session_id: String,
     mut options: ExportOptions,
 ) -> IpcResult<ExportResult> {
+    // Checking the folder can take seconds on a disk that has to wake up, and
+    // the user can cancel during that time as well.
+    let export = core.begin_export();
+    let cancel = export.token().clone();
     let dir = check_export_dir(&core, &picked, &options.destination_dir)?;
     options.destination_dir = dir.to_string_lossy().into_owned();
-    blocking(&core, move |c| c.export_stems(&session_id, options)).await
+    blocking(&core, move |c| {
+        c.export_stems(&session_id, options, &cancel)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -335,13 +342,10 @@ pub(crate) async fn install_update(
     core: Core<'_>,
     app: AppHandle,
     updater: State<'_, crate::updates::Updates>,
+    stop_work: bool,
 ) -> IpcResult<()> {
     // Installing restarts the app, on Windows without asking anyone.
-    if core.has_active_work() {
-        return Err(IpcError::busy(
-            "A split or an export is still running. Update when it has finished, or cancel it first.",
-        ));
-    }
+    core.check_restart(stop_work)?;
     updater.install(&app).await
 }
 

@@ -484,6 +484,9 @@ impl Engine for CoreEngine {
                 )
             })
             .collect();
+        if let Some(reason) = &result.tagging_failure {
+            log::warn!("couldn't name the instruments in the stems: {reason}");
+        }
         Ok(SplitOutput {
             stems,
             model_ids: result.model_ids,

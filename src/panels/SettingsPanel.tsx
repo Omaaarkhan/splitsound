@@ -196,8 +196,9 @@ export function SettingsPanel({
           <h3 className="settings-section__title">Models</h3>
           <ul className="model-list">
             {models.map((model) => {
-              const isDownloading = model.downloadProgress !== null;
-              const isWaiting = !isDownloading && waitingIds.includes(model.id);
+              // A model that waits its turn is already listed with a progress of 0.
+              const isWaiting = waitingIds.includes(model.id);
+              const isDownloading = !isWaiting && model.downloadProgress !== null;
               const pct = isDownloading ? Math.round((model.downloadProgress ?? 0) * 100) : 0;
               return (
                 <li key={model.id} className="model-row">

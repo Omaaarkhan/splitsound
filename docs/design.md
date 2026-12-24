@@ -283,8 +283,9 @@ fader moved, and on "Separate stems" otherwise. Below come a format menu (WAV
 "Exported 5 files" with the action "Show in folder", which selects the first
 of them.
 
-- If every stem is silent there is no mix to export, and the panel says so. A
-  master level other than 0 dB gets a line of its own, because it applies too.
+- If every stem is silent, or the master level is all the way down, there is no
+  mix to export, and the panel says so. Any other master level than 0 dB gets a
+  line of its own, because it applies too.
 - The folder starts as the last one used, or else SplitSound's folder in the
   user's music folder. If there is neither, the field says "No folder chosen",
   the key says "Choose a folder", and nothing can be exported until one is.

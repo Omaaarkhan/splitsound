@@ -12,9 +12,10 @@ interface DialogPanelProps {
   children: ReactNode;
 }
 
-/** True while a drop-down inside the panel is open. Escape closes that first. */
-function hasOpenMenu(panel: HTMLElement): boolean {
-  return panel.querySelector('[aria-haspopup="listbox"][aria-expanded="true"]') !== null;
+/** True while the keys go to an open drop-down inside the panel. Escape closes that first. */
+function isUsingMenu(panel: HTMLElement): boolean {
+  const trigger = panel.querySelector('[aria-haspopup="listbox"][aria-expanded="true"]');
+  return trigger !== null && trigger === document.activeElement;
 }
 
 /** What Tab goes through: the panel, then the notices shown on top of it. */
@@ -72,7 +73,7 @@ export function DialogPanel({
       const openPanel = panelRef.current;
       if (!openPanel) return;
       if (e.key === "Escape") {
-        if (hasOpenMenu(openPanel)) return;
+        if (isUsingMenu(openPanel)) return;
         e.preventDefault();
         e.stopPropagation();
         onCloseRef.current();

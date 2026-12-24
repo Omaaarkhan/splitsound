@@ -545,11 +545,23 @@ fn a_cancelled_export_leaves_only_what_was_there_before() {
     fs::write(out.join("song (Vocals).wav"), b"mine").unwrap();
 
     std::thread::scope(|scope| {
-        let export = scope.spawn(|| f.core.export_stems(&id, export_options(&out, BOTH, true)));
+        let export = scope.spawn(|| {
+            f.core.export_stems(
+                &id,
+                export_options(&out, BOTH, true),
+                f.core.begin_export().token(),
+            )
+        });
         wait_for_flag(&writing);
         assert_eq!(file_names(&out).len(), 4);
         // A second export is waiting for the first. Cancel stops both.
-        let second = scope.spawn(|| f.core.export_stems(&id, export_options(&out, BOTH, true)));
+        let second = scope.spawn(|| {
+            f.core.export_stems(
+                &id,
+                export_options(&out, BOTH, true),
+                f.core.begin_export().token(),
+            )
+        });
         std::thread::sleep(Duration::from_millis(50));
         f.core.cancel_export();
         for export in [export, second] {
@@ -584,7 +596,13 @@ fn quitting_cancels_the_export_and_waits_for_it() {
     let out = f.root.join("exports");
     fs::create_dir(&out).unwrap();
     std::thread::scope(|scope| {
-        let export = scope.spawn(|| f.core.export_stems(&id, export_options(&out, BOTH, false)));
+        let export = scope.spawn(|| {
+            f.core.export_stems(
+                &id,
+                export_options(&out, BOTH, false),
+                f.core.begin_export().token(),
+            )
+        });
         wait_for_flag(&writing);
         f.core.shutdown();
         assert!(file_names(&out).is_empty(), "shutdown waits for the export");
@@ -593,7 +611,11 @@ fn quitting_cancels_the_export_and_waits_for_it() {
     // Nothing new can start any more.
     let error = f
         .core
-        .export_stems(&id, export_options(&out, BOTH, false))
+        .export_stems(
+            &id,
+            export_options(&out, BOTH, false),
+            f.core.begin_export().token(),
+        )
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::Cancelled);
 }
@@ -608,7 +630,11 @@ fn a_mixdown_alone_contains_every_stem_at_the_mixer_levels() {
 
     assert!(
         f.core
-            .export_stems(&id, export_options(&out, &[], false))
+            .export_stems(
+                &id,
+                export_options(&out, &[], false),
+                f.core.begin_export().token()
+            )
             .is_err()
     );
     let peak = |path: &str| {
@@ -617,7 +643,11 @@ fn a_mixdown_alone_contains_every_stem_at_the_mixer_levels() {
     };
     let all = f
         .core
-        .export_stems(&id, export_options(&out, &[], true))
+        .export_stems(
+            &id,
+            export_options(&out, &[], true),
+            f.core.begin_export().token(),
+        )
         .unwrap();
     assert_eq!(all.files.len(), 1);
     assert!(all.files[0].ends_with("song (Mix).wav"));
@@ -633,7 +663,11 @@ fn a_mixdown_alone_contains_every_stem_at_the_mixer_levels() {
     }
     let muted = f
         .core
-        .export_stems(&id, export_options(&out, &[], true))
+        .export_stems(
+            &id,
+            export_options(&out, &[], true),
+            f.core.begin_export().token(),
+        )
         .unwrap();
     assert_eq!(peak(&muted.files[0]), 0.0);
 }
@@ -674,7 +708,11 @@ fn the_default_export_folder_needs_no_picking_and_is_created_by_the_export() {
     // A failed export doesn't leave the new folder behind.
     let error = f
         .core
-        .export_stems(&id, export_options(&default, BOTH, false))
+        .export_stems(
+            &id,
+            export_options(&default, BOTH, false),
+            f.core.begin_export().token(),
+        )
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::DiskFull);
     assert!(!default.exists());
@@ -682,7 +720,11 @@ fn the_default_export_folder_needs_no_picking_and_is_created_by_the_export() {
     fail.store(false, Ordering::SeqCst);
     let result = f
         .core
-        .export_stems(&id, export_options(&default, BOTH, false))
+        .export_stems(
+            &id,
+            export_options(&default, BOTH, false),
+            f.core.begin_export().token(),
+        )
         .unwrap();
     assert_eq!(file_names(&default).len(), 2);
     // The path that comes back is accepted for the next export.
@@ -846,13 +888,52 @@ fn quitting_is_only_questioned_while_there_is_work_to_lose() {
     let out = f.root.join("exports");
     fs::create_dir(&out).unwrap();
     std::thread::scope(|scope| {
-        let export = scope.spawn(|| f.core.export_stems(&id, export_options(&out, BOTH, false)));
+        let export = scope.spawn(|| {
+            f.core.export_stems(
+                &id,
+                export_options(&out, BOTH, false),
+                f.core.begin_export().token(),
+            )
+        });
         wait_for_flag(&exporting);
         assert!(f.core.has_active_work());
+        // An update restarts the app: only once the user agreed to that.
+        assert_eq!(
+            f.core.check_restart(false).unwrap_err().code,
+            ErrorCode::Busy
+        );
+        assert!(f.core.check_restart(true).is_ok());
         f.core.cancel_export();
         assert!(export.join().unwrap().is_err());
     });
     assert!(!f.core.has_active_work());
+    assert!(f.core.check_restart(false).is_ok());
+}
+
+#[test]
+fn an_export_can_be_cancelled_before_it_has_started() {
+    let f = Fixture::new(Hooks::default());
+    let id = f.import("song.wav");
+    f.start_split(&id);
+    f.wait_for("the split", &id, |s| s.status == SessionStatus::Ready);
+    let out = f.root.join("exports");
+    fs::create_dir(&out).unwrap();
+
+    let first = f.core.begin_export();
+    f.core.cancel_export();
+    let error = f
+        .core
+        .export_stems(&id, export_options(&out, BOTH, false), first.token())
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Cancelled);
+    assert!(file_names(&out).is_empty());
+
+    // The next export is not affected.
+    let second = f.core.begin_export();
+    f.core
+        .export_stems(&id, export_options(&out, BOTH, false), second.token())
+        .unwrap();
+    assert_eq!(file_names(&out).len(), 2);
 }
 
 #[cfg(target_os = "macos")]

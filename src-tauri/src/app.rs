@@ -676,6 +676,17 @@ impl AppCore {
         self.splits.is_busy() || self.active_exports.is_busy()
     }
 
+    /// Whether the app may restart for an update now. `stop_work` means that
+    /// the user agreed to lose the work in progress.
+    pub fn check_restart(&self, stop_work: bool) -> IpcResult<()> {
+        if self.has_active_work() && !stop_work {
+            return Err(IpcError::busy(
+                "A split or an export is still running. Update when it has finished, or cancel it first.",
+            ));
+        }
+        Ok(())
+    }
+
     fn engine(&self) -> IpcResult<&dyn Engine> {
         self.engine.as_deref().map_err(|error| error.clone().into())
     }
@@ -1663,16 +1674,25 @@ impl AppCore {
     }
 
     /// Cancels the running export and any that wait for it.
+    /// Registers an export, so that `cancel_export` reaches it from now on.
+    /// Hold on to the result until the export has ended.
+    pub fn begin_export(&self) -> Task<'_> {
+        self.active_exports.enter(&CancelToken::new())
+    }
+
     pub fn cancel_export(&self) {
         self.active_exports.cancel_all();
     }
 
     /// Writes stems, and optionally a mixdown, to a folder. If that fails or
     /// is cancelled, nothing the export made is left behind.
-    pub fn export_stems(&self, id: &str, options: ExportOptions) -> IpcResult<ExportResult> {
+    pub fn export_stems(
+        &self,
+        id: &str,
+        options: ExportOptions,
+        cancel: &CancelToken,
+    ) -> IpcResult<ExportResult> {
         let engine = self.engine()?;
-        let task = self.active_exports.enter(&CancelToken::new());
-        let cancel = task.token();
         // Lock order: `exports` -> `session_lock`.
         let _export = lock(&self.exports);
         let session_lock = self.session_locks.get(id);

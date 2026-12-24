@@ -156,6 +156,11 @@ export function clearStandingNotice(): void {
   }));
 }
 
+/** Puts back a standing notice that was withdrawn. It shows when no other notice does. */
+export function restoreStandingNotice(standingNotice: Notice | null): void {
+  uiStore.setState((prev) => ({ ...prev, standingNotice }));
+}
+
 /** Shows a notice if `task` fails. For commands nothing else waits for. */
 export function reportErrors(task: Promise<unknown>): void {
   task.catch((err) => {

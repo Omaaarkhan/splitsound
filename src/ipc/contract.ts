@@ -500,9 +500,11 @@ export interface Commands {
   /**
    * Downloads the update found by the last `check_for_update`, verifies its
    * signature, installs it and restarts the app. Progress arrives as
-   * `update:progress`. Rejects if there is nothing to install.
+   * `update:progress`. Rejects if there is nothing to install, and with `busy`
+   * if a split or an export is running, unless `stopWork` says that the user
+   * agreed to lose it.
    */
-  install_update: { args: Record<string, never>; result: null };
+  install_update: { args: { stopWork: boolean }; result: null };
 }
 
 /* ------------------------------------------------------------------ */

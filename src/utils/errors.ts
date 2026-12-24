@@ -7,6 +7,7 @@ export const COPY = {
   /** For any failure whose reason is not known: it must not blame the connection. */
   modelDownloadFailed: "The model couldn't be downloaded. Try again.",
   modelDownloadOffline: "The model couldn't be downloaded. Check your connection and try again.",
+  updateOffline: "Couldn't reach the update server. Check your connection and try again.",
   notEnoughMemory:
     "This song needs more memory than is free right now. Close other apps and try again.",
   diskFull: "There isn't enough free disk space. Free some up and try again.",

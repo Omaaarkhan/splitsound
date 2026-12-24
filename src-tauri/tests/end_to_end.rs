@@ -260,6 +260,7 @@ fn import_scan_split_export_drag_delete() {
                 destination_dir: out.to_string_lossy().into(),
                 include_mixdown: true,
             },
+            f.core.begin_export().token(),
         )
         .unwrap();
     let names: Vec<String> = res
@@ -296,6 +297,7 @@ fn import_scan_split_export_drag_delete() {
                 destination_dir: out.to_string_lossy().into(),
                 include_mixdown: false,
             },
+            f.core.begin_export().token(),
         )
         .unwrap();
     assert!(again.files[0].ends_with("My Song- Live (Bass).wav"));
@@ -307,6 +309,7 @@ fn import_scan_split_export_drag_delete() {
             destination_dir: out.to_string_lossy().into(),
             include_mixdown: false,
         },
+        f.core.begin_export().token(),
     );
     assert_eq!(flac.unwrap_err().code, ErrorCode::UnsupportedFormat);
     assert!(
@@ -319,6 +322,7 @@ fn import_scan_split_export_drag_delete() {
                     destination_dir: out.to_string_lossy().into(),
                     include_mixdown: false,
                 },
+                f.core.begin_export().token()
             )
             .is_err(),
         "stem not in this split"
@@ -1012,6 +1016,7 @@ fn delete_and_resplit_wait_for_in_flight_readers_and_release_mappings() {
                 destination_dir: out_str,
                 include_mixdown: false,
             },
+            core_for_export.begin_export().token(),
         )
     });
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();

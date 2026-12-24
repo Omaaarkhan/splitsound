@@ -116,8 +116,10 @@ export const PreSplitView = memo(function PreSplitView({
   if (onBackToStems) startLabel = "Split again";
 
   const scanBatchSet = useMemo(() => new Set(scanBatchIds), [scanBatchIds]);
-  const downloadFraction = computeModelDownloadFraction(models, progressById, scanBatchSet);
-  const scanModelDownloading = getScanModels(models).some(
+  // Other models may be downloading too, but only these two are needed to listen.
+  const scanModels = getScanModels(models);
+  const downloadFraction = computeModelDownloadFraction(scanModels, progressById, scanBatchSet);
+  const scanModelDownloading = scanModels.some(
     (m) => m.downloadProgress !== null || m.id in progressById,
   );
   const showScanDownloading =

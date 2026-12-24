@@ -94,6 +94,38 @@ describe("updating", () => {
     expect(uiStore.getState().panel.type).toBe("none");
     expect(installs).toEqual(["install"]);
   });
+
+  it("tells the backend that the user agreed to stop the work", async () => {
+    const answers: boolean[] = [];
+    overrideCommand(app.backend, "install_update", async ({ stopWork }) => {
+      answers.push(stopWork);
+      return null;
+    });
+    await startInstallUpdate(true);
+    expect(answers).toEqual([true]);
+  });
+
+  it("asks after all when the backend knows of work this window doesn't", async () => {
+    showUpdateAvailableNotice({ version: "26.48.0", notes: "" });
+    libraryStore.setState((prev) => ({ ...prev, sessions: [] }));
+    overrideCommand(app.backend, "install_update", () =>
+      Promise.reject({ code: "busy", message: "A split or an export is still running." }),
+    );
+    await startInstallUpdate();
+    expect(uiStore.getState().panel.type).toBe("confirm-update");
+    expect(uiStore.getState().notice?.text).toBe("SplitSound 26.48.0 is available.");
+  });
+
+  it("keeps the offer when the connection was the problem", async () => {
+    showUpdateAvailableNotice({ version: "26.48.0", notes: "" });
+    overrideCommand(app.backend, "install_update", () =>
+      Promise.reject({ code: "offline", message: "Couldn't reach the update server." }),
+    );
+    await startInstallUpdate(true);
+    expect(uiStore.getState().notice?.text).toMatch(/^Couldn't reach the update server/);
+    dismissNotice();
+    expect(uiStore.getState().notice?.text).toBe("SplitSound 26.48.0 is available.");
+  });
 });
 
 describe("adding songs", () => {

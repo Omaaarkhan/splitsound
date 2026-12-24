@@ -56,9 +56,12 @@ import { isSplitRunning, noteRunningSplit, trackSplit, type SplitOutcome } from 
 import {
   clearStandingNotice,
   closeSessionPanels,
+  dismissNotice,
   openPanel,
+  restoreStandingNotice,
   setImporting,
   showNotice,
+  uiStore,
 } from "./uiStore";
 
 let startupUpdateCheckDone = false;
@@ -85,20 +88,33 @@ function isWorkRunning(): boolean {
 }
 
 /** Installs the update and restarts, asking first if that would stop a split or an export. */
-export async function startInstallUpdate(confirmed = false): Promise<void> {
-  if (!confirmed && isWorkRunning()) {
+export async function startInstallUpdate(stopWork = false): Promise<void> {
+  if (!stopWork && isWorkRunning()) {
     openPanel({ type: "confirm-update" });
     return;
   }
+  const offer = uiStore.getState().standingNotice;
   clearStandingNotice();
   showNotice("Downloading the update", {
     autoDismissMs: null,
     dismissLabel: null,
   });
   try {
-    await invoke("install_update");
-  } catch {
-    showNotice("Couldn't install the update. Try again later.", { tone: "error" });
+    await invoke("install_update", { stopWork });
+  } catch (err) {
+    const code = isIpcError(err) ? err.code : null;
+    if (code === "busy") {
+      // Something was started that this window had not heard of yet.
+      restoreStandingNotice(offer);
+      dismissNotice();
+      openPanel({ type: "confirm-update" });
+    } else if (code === "offline") {
+      // The update that was found is still there to be tried again.
+      restoreStandingNotice(offer);
+      showNotice(COPY.updateOffline, { tone: "error" });
+    } else {
+      showNotice("Couldn't install the update. Try again later.", { tone: "error" });
+    }
   }
 }
 

@@ -362,6 +362,8 @@ export function createMockBackend(opts: MockBackendOptions = {}): MockBackend {
   /** Requested downloads run one after the other. Raising the round cancels those of the last. */
   let downloadQueue: Promise<void> = Promise.resolve();
   let downloadRound = 0;
+  /** Models of the download requests that wait behind the running one. */
+  const queuedModelIds = new Set<string>();
   let importCounter = 1;
 
   function emit<E extends EventName>(event: E, payload: Events[E]): void {
@@ -476,7 +478,9 @@ export function createMockBackend(opts: MockBackendOptions = {}): MockBackend {
 
         // A head placed beyond the loop plays on to the end of the song.
         const { loop } = playback;
-        if (loop && prevPos < loop.endSec && nextPos >= loop.endSec) {
+        // Nothing follows a loop that ends with the song, so it always goes on.
+        const endsWithSong = loop !== null && loop.endSec >= playback.durationSec;
+        if (loop && (prevPos < loop.endSec || endsWithSong) && nextPos >= loop.endSec) {
           nextPos = loop.startSec;
         } else if (nextPos >= playback.durationSec) {
           playback.positionSec = playback.durationSec;
@@ -564,6 +568,9 @@ export function createMockBackend(opts: MockBackendOptions = {}): MockBackend {
     for (const id of modelIds) {
       ok = await runModelDownload(id, shouldFail);
       if (!ok) break;
+    }
+    for (const model of models) {
+      if (modelIds.includes(model.id)) model.downloadProgress = null;
     }
     emit("models:changed", models);
     return ok;
@@ -1280,14 +1287,28 @@ export function createMockBackend(opts: MockBackendOptions = {}): MockBackend {
         downloadQueue = downloadQueue.then(async () => {
           // A job cancelled while it waited is dropped without an event.
           if (round !== downloadRound) return;
+          for (const id of ids) queuedModelIds.delete(id);
           const ok = await runDownloadJob(ids);
           if (ok) rescanWaitingSessionsIfReady();
         });
+        for (const model of targets) {
+          if (model.installed || model.downloadProgress !== null) continue;
+          model.downloadProgress = 0;
+          queuedModelIds.add(model.id);
+        }
+        emit("models:changed", models);
         return null as Commands[K]["result"];
       }
 
       case "cancel_model_downloads": {
         downloadRound++;
+        for (const model of models) {
+          if (queuedModelIds.has(model.id)) model.downloadProgress = null;
+        }
+        if (queuedModelIds.size > 0) {
+          queuedModelIds.clear();
+          emit("models:changed", models);
+        }
         for (const [id, tracker] of activeSplits) {
           const s = sessions.get(id);
           if (s && tracker.downloading) requestSplitCancel(s);
@@ -1361,6 +1382,17 @@ export function createMockBackend(opts: MockBackendOptions = {}): MockBackend {
       case "install_update": {
         if (!lastFoundUpdate) {
           throw makeError("not_found", "There is no update to install.");
+        }
+        const { stopWork } = args as Commands["install_update"]["args"];
+        let isBusy = runningExport !== null;
+        for (const session of sessions.values()) {
+          if (session.status === "queued" || session.status === "splitting") isBusy = true;
+        }
+        if (isBusy && !stopWork) {
+          throw makeError(
+            "busy",
+            "A split or an export is still running. Update when it has finished, or cancel it first.",
+          );
         }
         const totalBytes = updateTotalBytesUnknown ? null : 40_000_000;
         const fractions = [0.15, 0.4, 0.75, 1];
