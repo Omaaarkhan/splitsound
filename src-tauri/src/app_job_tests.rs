@@ -11,6 +11,9 @@ use crate::engine::{
 use std::sync::atomic::{AtomicBool, Ordering};
 
 type ScanHook = dyn Fn(&CancelToken) -> Option<EngineResult<ScanOutcome>> + Send + Sync;
+type DownloadHook =
+    dyn Fn(&[String], &mut Progress, &CancelToken) -> Option<EngineResult<()>> + Send + Sync;
+type Progress<'a> = dyn FnMut(ModelDownloadProgress) + Send + 'a;
 type SplitHook = dyn Fn(&SplitRequest, &CancelToken) -> Option<EngineError> + Send + Sync;
 
 /// What to do instead of (or before) a step of the mock engine. A hook that
@@ -19,6 +22,7 @@ type SplitHook = dyn Fn(&SplitRequest, &CancelToken) -> Option<EngineError> + Se
 struct Hooks {
     scan: Option<Box<ScanHook>>,
     split: Option<Box<SplitHook>>,
+    download: Option<Box<DownloadHook>>,
 }
 
 struct HookedEngine {
@@ -67,7 +71,11 @@ impl Engine for HookedEngine {
         p: &mut (dyn FnMut(ModelDownloadProgress) + Send),
         c: &CancelToken,
     ) -> EngineResult<()> {
-        self.mock.download_models(ids, a, p, c)
+        self.hooks
+            .download
+            .as_ref()
+            .and_then(|hook| hook(ids, p, c))
+            .unwrap_or_else(|| self.mock.download_models(ids, a, p, c))
     }
     fn remove_model(&self, id: &str) -> EngineResult<()> {
         self.mock.remove_model(id)
@@ -83,6 +91,7 @@ impl Engine for HookedEngine {
 struct Fixture {
     root: PathBuf,
     core: Arc<AppCore>,
+    sink: Arc<RecordingSink>,
 }
 
 impl Fixture {
@@ -94,18 +103,19 @@ impl Fixture {
             cache_dir: paths.engine_cache_dir.clone(),
             onnxruntime: None,
         };
+        let sink = Arc::new(RecordingSink::default());
         let core = AppCore::start(CoreOptions {
             paths,
             engine: Ok(Arc::new(HookedEngine {
                 mock: MockEngine::with_time_scale(config, 0.0),
                 hooks,
             })),
-            events: Arc::new(RecordingSink::default()),
+            events: sink.clone(),
             audio: Arc::new(|| Box::new(NoDeviceBackend) as Box<dyn AudioBackend>),
             version: "0.0.0-test".into(),
         })
         .unwrap();
-        Fixture { root, core }
+        Fixture { root, core, sink }
     }
 
     fn import(&self, name: &str) -> String {
@@ -127,6 +137,16 @@ impl Fixture {
             done
         });
         session.unwrap()
+    }
+
+    /// `downloadProgress` of a model, as the UI sees it.
+    fn progress(&self, model: &str) -> Option<f64> {
+        let models = self.core.list_models().unwrap();
+        models
+            .iter()
+            .find(|m| m.id == model)
+            .unwrap()
+            .download_progress
     }
 
     fn split_and_wait(&self, id: &str) -> Session {
@@ -294,4 +314,169 @@ fn a_song_that_cannot_be_removed_yet_is_scanned_again() {
         s.analysis == AnalysisStatus::Done
     });
     f.core.delete_session(&id).unwrap();
+}
+
+/// A download that reports a little progress and then runs until cancelled.
+fn endless_download(ids: &[String], progress: &mut Progress, cancel: &CancelToken) {
+    progress(ModelDownloadProgress {
+        model_id: ids[0].clone(),
+        received_bytes: 25,
+        total_bytes: 100,
+    });
+    while !cancel.is_cancelled() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn hooks_with_endless_downloads() -> Hooks {
+    Hooks {
+        download: Some(Box::new(|ids, progress, cancel| {
+            endless_download(ids, progress, cancel);
+            Some(Err(EngineError::cancelled()))
+        })),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn queued_downloads_report_progress_until_cancelled() {
+    let f = Fixture::new(hooks_with_endless_downloads());
+    let downloads = |ids: &[&str]| {
+        let ids = ids.iter().map(|id| id.to_string()).collect();
+        f.core.download_models(ids, false).unwrap();
+    };
+    downloads(&["scnet_small", "scnet_large"]);
+    f.sink.take();
+    downloads(&["melband_roformer_vocals"]);
+    let announced = f.sink.take().into_iter().any(|event| match event {
+        AppEvent::ModelsChanged(models) => models
+            .iter()
+            .any(|m| m.id == "melband_roformer_vocals" && m.download_progress == Some(0.0)),
+        _ => false,
+    });
+    assert!(announced, "the queued download was not announced");
+    wait_until("the first download", || {
+        f.progress("scnet_small") == Some(0.25)
+    });
+    assert_eq!(f.progress("scnet_large"), Some(0.0), "next in the request");
+    assert_eq!(f.progress("melband_roformer_vocals"), Some(0.0));
+    assert_eq!(f.progress("htdemucs_6s"), None);
+
+    f.core.cancel_model_downloads();
+    assert_eq!(f.progress("melband_roformer_vocals"), None);
+    wait_until("the first download to stop", || {
+        f.progress("scnet_small").is_none() && f.progress("scnet_large").is_none()
+    });
+}
+
+#[test]
+fn a_finished_download_leaves_the_next_request_waiting() {
+    let release = Arc::new(AtomicBool::new(false));
+    let release_hook = release.clone();
+    let f = Fixture::new(Hooks {
+        download: Some(Box::new(move |ids, progress, cancel| {
+            if ids[0] == "scnet_small" {
+                return None;
+            }
+            wait_for_flag(&release_hook);
+            endless_download(ids, progress, cancel);
+            Some(Err(EngineError::cancelled()))
+        })),
+        ..Default::default()
+    });
+    f.core
+        .download_models(vec!["scnet_small".into()], false)
+        .unwrap();
+    f.core
+        .download_models(vec!["scnet_large".into()], false)
+        .unwrap();
+    wait_until("the first model", || {
+        let models = f.core.list_models().unwrap();
+        models.iter().any(|m| m.id == "scnet_small" && m.installed)
+    });
+    assert_eq!(f.progress("scnet_small"), None);
+    assert_eq!(f.progress("scnet_large"), Some(0.0));
+    release.store(true, Ordering::SeqCst);
+}
+
+#[test]
+fn cancelling_downloads_stops_those_made_by_scans_and_splits() {
+    let f = Fixture::new(hooks_with_endless_downloads());
+    // The scan needs its model again.
+    f.core.remove_model("instrument_tagger").unwrap();
+    let scanned = f.import("scanned.wav");
+    let waiting = f.import("waiting.wav");
+    f.start_split(&scanned);
+    wait_until("both downloads", || {
+        f.progress("instrument_tagger") == Some(0.25) && f.progress("scnet_small") == Some(0.25)
+    });
+
+    f.core.cancel_model_downloads();
+    let s = f.wait_for("the cancelled jobs", &scanned, |s| {
+        s.analysis != AnalysisStatus::Pending && s.status != SessionStatus::Splitting
+    });
+    assert_eq!(s.analysis, AnalysisStatus::Unavailable);
+    assert_eq!(s.status, SessionStatus::Imported);
+    assert_eq!(s.error, None);
+    // The scan behind it must not start the same download again.
+    f.wait_for("the queued scan", &waiting, |s| {
+        s.analysis == AnalysisStatus::Unavailable
+    });
+    assert_eq!(f.progress("instrument_tagger"), None);
+    assert_eq!(f.progress("scnet_small"), None);
+}
+
+#[test]
+fn quitting_cancels_every_job_before_waiting_for_any() {
+    // Like a store that lets one thread in at a time and doesn't notice a
+    // cancel while it waits.
+    let store = Mutex::new(());
+    let waiting = Arc::new(AtomicBool::new(false));
+    let waiting_hook = waiting.clone();
+    let f = Fixture::new(Hooks {
+        download: Some(Box::new(move |ids, progress, cancel| {
+            if ids[0] == "scnet_small" {
+                waiting_hook.store(true, Ordering::SeqCst);
+            }
+            let _busy = lock(&store);
+            endless_download(ids, progress, cancel);
+            Some(Err(EngineError::cancelled()))
+        })),
+        ..Default::default()
+    });
+    f.core.remove_model("instrument_tagger").unwrap();
+    let id = f.import("song.wav");
+    wait_until("the scan's download", || {
+        f.progress("instrument_tagger") == Some(0.25)
+    });
+    f.start_split(&id);
+    wait_for_flag(&waiting);
+
+    let started = Instant::now();
+    f.core.shutdown_within(Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // The scan was interrupted rather than declined: it is due next time.
+    assert_eq!(
+        f.core.get_session(&id).unwrap().analysis,
+        AnalysisStatus::Pending
+    );
+}
+
+#[test]
+fn quitting_gives_up_on_a_job_that_ignores_the_cancel() {
+    let release = Arc::new(AtomicBool::new(false));
+    let release_hook = release.clone();
+    let f = Fixture::new(Hooks {
+        scan: Some(Box::new(move |_| {
+            wait_for_flag(&release_hook);
+            Some(silent_scan())
+        })),
+        ..Default::default()
+    });
+    let id = f.import("song.wav");
+    wait_until("the scan", || f.core.scans.is_running(&id));
+    let started = Instant::now();
+    f.core.shutdown_within(Duration::from_millis(100));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    release.store(true, Ordering::SeqCst);
 }

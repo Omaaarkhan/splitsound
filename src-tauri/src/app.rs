@@ -23,13 +23,15 @@ use crate::settings::SettingsStore;
 use crate::util::{
     self, lock, now_iso8601, read_lock, sanitize_file_stem, unique_path, write_lock,
 };
-use crate::worker::{Cancelled, Job, Worker};
+use crate::worker::{Cancelled, Job, Task, TaskSet, Worker};
 
 /// Largest audio file accepted for import (4 GiB).
 pub const MAX_IMPORT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Largest model file accepted for manual import (8 GiB).
 pub const MAX_MODEL_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_TAG_CHARS: usize = 1024;
+/// How long quitting waits for cancelled work to stop.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 /// Maximum number of model download requests waiting behind the active one.
 const MAX_QUEUED_DOWNLOADS: usize = 32;
 /// How long deleting a song waits for its split, and then for its scan, to stop.
@@ -220,6 +222,37 @@ impl DragCopyState {
     }
 }
 
+/// Which models are being fetched, and how far each has come.
+#[derive(Default)]
+struct DownloadState {
+    /// One entry per model of every accepted request, from the moment it is
+    /// queued until it has ended.
+    requested: Vec<String>,
+    /// Fraction received and when it was last sent to the UI.
+    received: HashMap<String, (f64, Instant)>,
+}
+
+/// A model download in progress, on whichever worker runs it. Registered so
+/// that `cancel_model_downloads` finds it; cleans up when dropped.
+struct ModelDownload<'a> {
+    core: &'a AppCore,
+    ids: &'a [String],
+    task: Task<'a>,
+}
+
+impl ModelDownload<'_> {
+    /// Cancelled with the job that needs the models, or on its own.
+    fn token(&self) -> &CancelToken {
+        self.task.token()
+    }
+}
+
+impl Drop for ModelDownload<'_> {
+    fn drop(&mut self) {
+        self.core.forget_downloads(self.ids);
+    }
+}
+
 pub struct AppCore {
     pub paths: AppPaths,
     engine: EngineResult<Arc<dyn Engine>>,
@@ -241,7 +274,9 @@ pub struct AppCore {
     session_locks: SessionLocks,
     removing: Mutex<HashSet<String>>,
     downloads: Worker<DownloadJob>,
-    download_progress: Mutex<HashMap<String, (f64, Instant)>>,
+    download_state: Mutex<DownloadState>,
+    /// Downloads in progress on any of the workers.
+    active_downloads: TaskSet,
     /// Canonical paths handed to the UI (exports, drag files, export folders).
     handed_out: Mutex<HashSet<PathBuf>>,
     version: String,
@@ -482,7 +517,6 @@ impl AppCore {
                 move |_key, msg| {
                     log::error!("model download panicked: {msg}");
                     if let Some(c) = w6.upgrade() {
-                        lock(&c.download_progress).clear();
                         c.models_changed();
                     }
                 },
@@ -504,7 +538,8 @@ impl AppCore {
                 session_locks: SessionLocks::default(),
                 removing: Mutex::new(HashSet::new()),
                 downloads,
-                download_progress: Mutex::new(HashMap::new()),
+                download_state: Mutex::new(DownloadState::default()),
+                active_downloads: TaskSet::default(),
                 handed_out: Mutex::new(HashSet::new()),
                 version: opts.version,
             }
@@ -540,11 +575,21 @@ impl AppCore {
         Ok(core)
     }
 
-    /// Cancels background work. Called on exit.
+    /// Cancels background work and waits a moment for it to stop. Called on
+    /// exit. Everything is cancelled before anything is waited for, because
+    /// one job can be waiting for another (a split for a download).
     pub fn shutdown(&self) {
-        self.downloads.shutdown();
-        self.splits.shutdown();
-        self.scans.shutdown();
+        self.shutdown_within(SHUTDOWN_WAIT);
+    }
+
+    fn shutdown_within(&self, wait: Duration) {
+        self.downloads.signal_shutdown();
+        self.splits.signal_shutdown();
+        self.scans.signal_shutdown();
+        let deadline = Instant::now() + wait;
+        self.downloads.shutdown_by(deadline);
+        self.splits.shutdown_by(deadline);
+        self.scans.shutdown_by(deadline);
         if let Ok(engine) = &self.engine {
             engine.unload_models();
         }
@@ -963,15 +1008,26 @@ impl AppCore {
                     {
                         return Ok(None);
                     }
+                    let download = self.begin_download(&ids, cancel);
                     let downloaded = engine.download_models(
                         &ids,
                         false,
                         &mut |p| self.note_download_progress(&p),
-                        cancel,
+                        download.token(),
                     );
-                    self.clear_download_progress(&ids);
+                    drop(download);
                     self.models_changed();
                     if let Err(error) = downloaded {
+                        if cancel.is_cancelled() {
+                            return Err(error.into());
+                        }
+                        if error.is_cancelled() {
+                            // The user doesn't want this download, so don't
+                            // start it again for the next song in the queue.
+                            for waiting in self.scans.take_pending() {
+                                self.set_analysis(&waiting, AnalysisStatus::Unavailable, None);
+                            }
+                        }
                         log::info!("instrument preview models for {id} are unavailable: {error}");
                         return Ok(None);
                     }
@@ -1032,12 +1088,16 @@ impl AppCore {
     /* -------------------------------------------------------------- */
 
     fn models_with_progress(&self, mut models: Vec<ModelStatus>) -> Vec<ModelStatus> {
-        let p = lock(&self.download_progress);
+        let downloads = lock(&self.download_state);
         for m in &mut models {
             m.download_progress = if m.installed {
                 None
+            } else if let Some((fraction, _)) = downloads.received.get(&m.id) {
+                Some(*fraction)
+            } else if downloads.requested.contains(&m.id) {
+                Some(0.0)
             } else {
-                p.get(&m.id).map(|v| v.0)
+                None
             };
         }
         models
@@ -1235,6 +1295,7 @@ impl AppCore {
                 .map(|m| (m.id.as_str(), m.name.as_str()))
                 .collect();
             let mut got: HashMap<String, u64> = HashMap::new();
+            let download = self.begin_download(&ids, cancel);
             let res = engine.download_models(
                 &ids,
                 job.accept_restricted,
@@ -1253,9 +1314,9 @@ impl AppCore {
                         false,
                     );
                 },
-                cancel,
+                download.token(),
             );
-            self.clear_download_progress(&ids);
+            drop(download);
             self.models_changed();
             res?;
             self.rescan_unavailable();
@@ -1802,7 +1863,7 @@ impl AppCore {
             0.0
         };
         let emit = {
-            let mut map = lock(&self.download_progress);
+            let map = &mut lock(&self.download_state).received;
             let now = Instant::now();
             let due = map
                 .get(&p.model_id)
@@ -1821,25 +1882,50 @@ impl AppCore {
         }
     }
 
-    fn clear_download_progress(&self, ids: &[String]) {
-        let mut map = lock(&self.download_progress);
+    /// Reports `ids` as downloading until [`AppCore::forget_downloads`].
+    fn note_requested_downloads(&self, ids: &[String]) {
+        lock(&self.download_state).requested.extend_from_slice(ids);
+    }
+
+    /// Ends one request for `ids`. A model that another request still waits
+    /// for keeps being reported as downloading.
+    fn forget_downloads(&self, ids: &[String]) {
+        let mut state = lock(&self.download_state);
         for id in ids {
-            map.remove(id);
+            if let Some(i) = state.requested.iter().position(|r| r == id) {
+                state.requested.remove(i);
+            }
+            if !state.requested.contains(id) {
+                state.received.remove(id);
+            }
+        }
+    }
+
+    /// Registers a download of `ids` that `job` is about to make.
+    fn begin_download<'a>(&'a self, ids: &'a [String], job: &CancelToken) -> ModelDownload<'a> {
+        self.note_requested_downloads(ids);
+        ModelDownload {
+            core: self,
+            ids,
+            task: self.active_downloads.enter(job),
         }
     }
 
     fn run_download(&self, job: DownloadJob, token: &CancelToken) {
+        let download = self.begin_download(&job.ids, token);
+        // The entry made when the job was queued has been taken over.
+        self.forget_downloads(&job.ids);
         let res = self.engine().and_then(|engine| {
             engine
                 .download_models(
                     &job.ids,
                     job.accept_restricted,
                     &mut |p| self.note_download_progress(&p),
-                    token,
+                    download.token(),
                 )
                 .map_err(IpcError::from)
         });
-        self.clear_download_progress(&job.ids);
+        drop(download);
         match res {
             Ok(()) => self.rescan_unavailable(),
             Err(e) if e.code == ErrorCode::Cancelled => {
@@ -1874,25 +1960,38 @@ impl AppCore {
         if unique_ids.is_empty() {
             return Ok(());
         }
-        self.downloads
-            .try_push(
-                DownloadJob {
-                    key: util::new_session_id(),
-                    ids: unique_ids,
-                    accept_restricted,
-                },
-                MAX_QUEUED_DOWNLOADS,
-            )
-            .map_err(|_| {
-                IpcError::busy(
-                    "Too many model downloads are already queued. Wait for them to finish.",
-                )
-            })?;
+        // Noted before the job is queued: it may end before `try_push` returns.
+        self.note_requested_downloads(&unique_ids);
+        let queued = self.downloads.try_push(
+            DownloadJob {
+                key: util::new_session_id(),
+                ids: unique_ids,
+                accept_restricted,
+            },
+            MAX_QUEUED_DOWNLOADS,
+        );
+        if let Err(job) = queued {
+            self.forget_downloads(&job.ids);
+            return Err(IpcError::busy(
+                "Too many model downloads are already queued. Wait for them to finish.",
+            ));
+        }
+        self.models_changed();
         Ok(())
     }
 
+    /// Cancels every model download: queued and running requests, and those
+    /// made by a scan (which becomes `unavailable`) or a split (which is
+    /// cancelled).
     pub fn cancel_model_downloads(&self) {
-        self.downloads.cancel_all();
+        let dropped = self.downloads.cancel_all();
+        self.active_downloads.cancel_all();
+        for job in &dropped {
+            self.forget_downloads(&job.ids);
+        }
+        if !dropped.is_empty() {
+            self.models_changed();
+        }
     }
 
     pub fn remove_model(&self, id: &str) -> IpcResult<()> {

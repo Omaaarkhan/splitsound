@@ -230,8 +230,11 @@ pub async fn download_models(
 
 #[tauri::command]
 pub async fn cancel_model_downloads(core: Core<'_>) -> IpcResult<()> {
-    core.cancel_model_downloads();
-    Ok(())
+    blocking(&core, |c| {
+        c.cancel_model_downloads();
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
