@@ -12,7 +12,7 @@
 //! remembers, per block, where in the song it ends and how loud each
 //! channel was. The callback counts the frames it plays, so the position
 //! and meters reported in ticks are those of what is actually being heard,
-//! not of what was rendered ~50 ms earlier.
+//! not of what was rendered a few callbacks earlier.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -26,7 +26,9 @@ use rtrb::Producer;
 
 use super::mapped::MappedWav;
 use super::mixer::{self, ChannelParams, MixerCore, RATE, RenderOutcome, Sources};
-use super::output::{ActivityFlag, BackendFactory, DeviceController, OutputLink, RING_FRAMES};
+use super::output::{
+    ActivityFlag, BackendFactory, DeviceController, DeviceCounters, OutputLink, RING_FRAMES,
+};
 use super::resample::Resampler;
 use crate::ipc::{
     AppEvent, ChannelState, ErrorCode, EventSink, IpcError, IpcResult, Level, LoopRange,
@@ -36,8 +38,11 @@ use crate::util::lock;
 
 /// Frames (at the device rate) rendered per block.
 const BLOCK: usize = 256;
-/// How far ahead of the device the mixer renders.
+/// How far ahead of the device the mixer renders at least. Short, so that
+/// mute, solo and fader moves are heard at once.
 const AHEAD_MS: usize = 24;
+/// The same before the first callback shows how much the device asks for.
+const AHEAD_UNKNOWN_MS: usize = 50;
 /// Window (~0.75 s at 44.1 kHz) prefetched ahead of active playback/seeks.
 const PREFETCH_FRAMES: u64 = 32_768;
 const TICK_EVERY: Duration = Duration::from_millis(33);
@@ -62,10 +67,13 @@ struct MixerInit {
     original: bool,
     loop_frames: Option<(u64, u64)>,
     position: u64,
+    /// Whether playback was started while no audio was attached.
+    playing: bool,
 }
 
 enum MixerCmd {
-    Load(Box<SessionAudio>, MixerInit),
+    /// The last field is the [`Shared::seek_epoch`] of the new song.
+    Load(Box<SessionAudio>, MixerInit, u64),
     Reattach(Box<SessionAudio>, MixerInit),
     Unload(Option<Sender<()>>),
     /// Fence: acknowledges once every earlier command (including any prior
@@ -92,6 +100,9 @@ struct PlayerState {
     auto_muted: Vec<SourceId>,
     /// Stems reported as `!present` on the most recent load or reattach.
     absent: Vec<SourceId>,
+    /// Bumped by everything that stops playback or changes the song, so a
+    /// `play` still waiting for the output device knows it was overruled.
+    stops: u64,
 }
 
 struct Shared {
@@ -195,6 +206,7 @@ impl Player {
                 playback: empty_state(0.0),
                 auto_muted: Vec::new(),
                 absent: Vec::new(),
+                stops: 0,
             }),
             heard: AtomicU64::new(0),
             seek_epoch: AtomicU64::new(0),
@@ -330,12 +342,14 @@ impl Player {
                 original: !has_stems,
                 loop_frames: None,
                 position: 0,
+                playing: false,
             };
             inner.playback = next;
+            inner.stops += 1;
             self.shared.heard.store(0, Ordering::Relaxed);
-            self.shared.seek_epoch.fetch_add(1, Ordering::Release);
+            let epoch = self.shared.seek_epoch.fetch_add(1, Ordering::AcqRel) + 1;
             let snap = self.shared.snapshot(&inner.playback);
-            self.send(MixerCmd::Load(Box::new(audio), init));
+            self.send(MixerCmd::Load(Box::new(audio), init, epoch));
             snap
         };
         self.shared.emit_snapshot(snap.clone());
@@ -360,6 +374,7 @@ impl Player {
             let mut inner = lock(&self.shared.state);
             if inner.playback.session_id.is_some() {
                 inner.playback = empty_state(inner.playback.master_gain_db);
+                inner.stops += 1;
                 inner.auto_muted.clear();
                 inner.absent.clear();
                 self.shared.heard.store(0, Ordering::Relaxed);
@@ -396,6 +411,7 @@ impl Player {
             let mut inner = lock(&self.shared.state);
             if inner.playback.session_id.as_deref() == Some(session_id) {
                 inner.playback = empty_state(inner.playback.master_gain_db);
+                inner.stops += 1;
                 inner.auto_muted.clear();
                 inner.absent.clear();
                 self.shared.heard.store(0, Ordering::Relaxed);
@@ -543,11 +559,13 @@ impl Player {
                 original: st.source == PlaybackSource::Original,
                 loop_frames: loop_frames(st.loop_range),
                 position: self.shared.heard.load(Ordering::Relaxed),
+                playing: st.playing,
             };
             let snap = self.shared.snapshot(st);
             // No `Play` here: a playing mixer keeps playing across the swap, and
             // one that already rendered to the end must not restart while its
-            // tail is still draining to the device.
+            // tail is still draining to the device. `init.playing` only counts
+            // when the audio was detached.
             self.send(MixerCmd::Reattach(Box::new(audio), init));
             snap
         };
@@ -563,16 +581,23 @@ impl Player {
     }
 
     /// Starts playback. Opens the output device if needed; rejects with
-    /// `audio_device` if there is none.
+    /// `audio_device` if there is none. Opening can take seconds: a pause,
+    /// load or unload in the meantime wins, and nothing starts.
     pub fn play(&self) -> IpcResult<()> {
-        Self::require_loaded(&lock(&self.shared.state).playback)?;
+        let stops = {
+            let inner = lock(&self.shared.state);
+            Self::require_loaded(&inner.playback)?;
+            inner.stops
+        };
         self.device()
             .ensure_open(Duration::from_secs(4))
             .map_err(|m| IpcError::new(ErrorCode::AudioDevice, m))?;
         let to_emit = {
             let mut inner = lock(&self.shared.state);
+            if inner.stops != stops {
+                return Ok(());
+            }
             let st = &mut inner.playback;
-            Self::require_loaded(st)?;
             if st.playing {
                 return Ok(());
             }
@@ -594,6 +619,7 @@ impl Player {
     pub fn pause(&self) {
         let to_emit = {
             let mut inner = lock(&self.shared.state);
+            inner.stops += 1;
             let st = &mut inner.playback;
             if st.playing {
                 st.playing = false;
@@ -609,6 +635,16 @@ impl Player {
         }
     }
 
+    /// Points the play head at `frame`: reported from now on, and rendered as
+    /// soon as the mixer gets there. The caller holds the state lock.
+    fn move_head(&self, frame: u64) {
+        let epoch = self.shared.seek_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.shared.heard.store(frame, Ordering::Relaxed);
+        self.send(MixerCmd::Seek(frame, epoch));
+    }
+
+    /// Moves the play head. With a loop set it may go anywhere: past the end
+    /// of the loop, playback runs on to the end of the song.
     pub fn seek(&self, position_sec: f64) -> IpcResult<()> {
         let tick = {
             let inner = lock(&self.shared.state);
@@ -619,10 +655,7 @@ impl Player {
             } else {
                 0.0
             };
-            let frames = sec_to_frames(sec);
-            let epoch = self.shared.seek_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-            self.shared.heard.store(frames, Ordering::Relaxed);
-            self.send(MixerCmd::Seek(frames, epoch));
+            self.move_head(sec_to_frames(sec));
             if !st.playing {
                 Some(PlaybackTick {
                     position_sec: sec,
@@ -738,7 +771,9 @@ impl Player {
     }
 
     /// Sets or clears the loop. Requests that are not a valid range inside
-    /// the song (non-finite, reversed, shorter than 10 ms) clear it.
+    /// the song (non-finite, reversed, shorter than 10 ms) clear it. A play
+    /// head at or past the end of the new loop moves to its start, playing or
+    /// not.
     pub fn set_loop(&self, range: Option<LoopRange>) -> IpcResult<()> {
         let snap = {
             let mut inner = lock(&self.shared.state);
@@ -748,10 +783,8 @@ impl Player {
             st.loop_range = l;
             if let Some(l) = l {
                 let heard = self.shared.heard.load(Ordering::Relaxed);
-                if heard >= sec_to_frames(l.end_sec) && !st.playing {
-                    self.shared
-                        .heard
-                        .store(sec_to_frames(l.start_sec), Ordering::Relaxed);
+                if heard >= sec_to_frames(l.end_sec) {
+                    self.move_head(sec_to_frames(l.start_sec));
                 }
             }
             let snap = self.shared.snapshot(st);
@@ -823,12 +856,45 @@ struct Mark {
     stopped: bool,
 }
 
+/// The end of the audio, still on its way through the resampler after the
+/// core stopped.
+struct Tail {
+    /// Device frames left to render.
+    left: usize,
+    /// Why the core stopped, reported with the last block of the tail.
+    outcome: RenderOutcome,
+}
+
 struct Out {
     producer: Producer<f32>,
-    played: Arc<AtomicU64>,
+    counters: Arc<DeviceCounters>,
     rate: u32,
     resampler: Resampler,
+    tail: Option<Tail>,
     pushed: u64,
+}
+
+impl Out {
+    /// Forgets audio the resampler still holds, so the next song does not
+    /// start with it.
+    fn discard_tail(&mut self) {
+        self.tail = None;
+        self.resampler.reset();
+    }
+
+    /// Frames to keep queued: enough for the device to take two callbacks'
+    /// worth before the mixer thread gets to run again.
+    fn ahead_frames(&self) -> usize {
+        let largest = self.counters.largest_callback.load(Ordering::Relaxed) as usize;
+        let ms = if largest == 0 {
+            AHEAD_UNKNOWN_MS
+        } else {
+            AHEAD_MS
+        };
+        (self.rate as usize * ms / 1000)
+            .max(largest * 2 + BLOCK)
+            .clamp(BLOCK * 2, RING_FRAMES - BLOCK)
+    }
 }
 
 struct MixerThread {
@@ -880,12 +946,18 @@ impl MixerThread {
         self.last_prefetch_pos = frame;
     }
 
+    /// True while audio is being rendered or is still on its way to the device.
+    fn is_busy(&self) -> bool {
+        self.core.is_active()
+            || !self.marks.is_empty()
+            || self.out.as_ref().is_some_and(|out| out.tail.is_some())
+    }
+
     fn run(mut self) {
         loop {
-            let busy = self.core.is_active() || !self.marks.is_empty();
             // Block indefinitely when idle/paused (0 wakeups/s); poll at ~250 Hz
-            // against the 24 ms render-ahead buffer while playing or draining.
-            let recv_result = if busy {
+            // against the render-ahead buffer while playing or draining.
+            let recv_result = if self.is_busy() {
                 self.rx.recv_timeout(Duration::from_millis(4))
             } else {
                 match self.rx.recv() {
@@ -922,9 +994,10 @@ impl MixerThread {
         // rendered are still queued for the device (a pause fade, or the tail
         // of a track that reached its end): rewinding to the heard position
         // then would play that queued audio a second time.
-        let live = preserve_live
-            && self.audio.is_some()
-            && (self.core.is_active() || !self.marks.is_empty());
+        let live = preserve_live && self.audio.is_some() && self.is_busy();
+        // Playback started while the audio was detached: the empty core had
+        // nothing to play, so this one has to start.
+        let start = self.audio.is_none() && init.playing;
         let prev_pos = self.core.position();
         let prev_transport = self.core.transport();
         let prev_xfade = self.core.xfade();
@@ -943,11 +1016,14 @@ impl MixerThread {
         } else {
             init.position
         };
-        self.core.seek(pos);
+        // The loop first: setting it would pull a head past its end back in.
         self.core.set_loop(init.loop_frames);
+        self.core.seek(pos);
         if live {
             self.core
                 .restore_live(prev_transport, prev_xfade, prev_playing, prev_ended);
+        } else if start {
+            self.core.play();
         }
         self.core.set_original(init.original);
         self.ids = audio
@@ -957,23 +1033,32 @@ impl MixerThread {
             .collect();
         self.audio = Some(audio);
         self.last_prefetch_pos = u64::MAX;
-        self.prefetch_at(pos);
+        self.prefetch_at(self.core.position());
         if !live {
             self.marks.clear();
             self.tick_peaks = [0.0; MAX_METERS];
+            if let Some(out) = &mut self.out {
+                out.discard_tail();
+            }
         }
     }
 
     /// Returns false on shutdown.
     fn handle(&mut self, cmd: MixerCmd) -> bool {
         match cmd {
-            MixerCmd::Load(audio, init) => self.install_audio(audio, init, false),
+            MixerCmd::Load(audio, init, epoch) => {
+                self.epoch = self.epoch.max(epoch);
+                self.install_audio(audio, init, false);
+            }
             MixerCmd::Reattach(audio, init) => self.install_audio(audio, init, true),
             MixerCmd::Unload(ack) => {
                 drop(self.audio.take());
                 self.core = MixerCore::new(0, 0);
                 self.ids.clear();
                 self.marks.clear();
+                if let Some(out) = &mut self.out {
+                    out.discard_tail();
+                }
                 self.last_prefetch_pos = u64::MAX;
                 if let Some(ack) = ack {
                     let _ = ack.send(());
@@ -982,17 +1067,26 @@ impl MixerThread {
             MixerCmd::Sync(ack) => {
                 let _ = ack.send(());
             }
-            MixerCmd::Play => self.core.play(),
+            MixerCmd::Play => {
+                self.core.play();
+                // The end of the track may still be queued if playback was
+                // paused and restarted just after reaching it.
+                for mark in &mut self.marks {
+                    mark.ended = false;
+                }
+            }
             MixerCmd::Pause => self.core.pause(),
             MixerCmd::Seek(f, ep) => {
-                self.epoch = ep;
+                // Never backwards: a new output or a loop jump may have moved
+                // on to a newer epoch while this seek was queued.
+                self.epoch = self.epoch.max(ep);
                 self.core.seek(f);
                 self.prefetch_at(f);
             }
             MixerCmd::Channel(i, p) => self.core.set_channel(i, p),
             MixerCmd::Master(db) => self.core.set_master_db(db),
             MixerCmd::Original(o) => self.core.set_original(o),
-            MixerCmd::Loop(l) => self.core.set_loop(l),
+            MixerCmd::Loop(l) => self.set_loop(l),
             MixerCmd::Output(link) => {
                 // Anything rendered for the old stream is gone: resume from
                 // what was last heard.
@@ -1010,9 +1104,10 @@ impl MixerThread {
                 }
                 self.out = Some(Out {
                     producer: link.producer,
-                    played: link.played,
+                    counters: link.counters,
                     rate: link.sample_rate,
                     resampler: Resampler::new(RATE, link.sample_rate),
+                    tail: None,
                     pushed: 0,
                 });
             }
@@ -1048,7 +1143,29 @@ impl MixerThread {
         true
     }
 
+    fn set_loop(&mut self, range: Option<(u64, u64)>) {
+        let before = self.core.position();
+        self.core.set_loop(range);
+        let position = self.core.position();
+        if position == before {
+            return;
+        }
+        // The core is ahead of what the player knows, so the head can be past
+        // the loop's end here only. Report the jump like a seek, or the blocks
+        // still queued would move the reported position back out of the loop.
+        let state = lock(&self.shared.state);
+        let newer_seek_queued = self.shared.seek_epoch.load(Ordering::Acquire) != self.epoch;
+        if !newer_seek_queued {
+            self.epoch += 1;
+            self.shared.seek_epoch.store(self.epoch, Ordering::Release);
+            self.shared.heard.store(position, Ordering::Relaxed);
+        }
+        drop(state);
+        self.prefetch_at(position);
+    }
+
     fn render_ahead(&mut self) {
+        let busy = self.is_busy();
         let Some(audio) = &self.audio else {
             self.shared.activity.set(!self.marks.is_empty());
             return;
@@ -1071,13 +1188,11 @@ impl MixerThread {
             self.shared.activity.set(!self.marks.is_empty());
             return;
         };
-        self.shared
-            .activity
-            .set(self.core.is_active() || !self.marks.is_empty());
+        self.shared.activity.set(busy);
         if out.producer.is_abandoned() {
             return;
         }
-        let target = (out.rate as usize * AHEAD_MS / 1000).max(BLOCK * 2);
+        let target = out.ahead_frames();
         let mut arr: [&[f32]; mixer::MAX_CHANNELS] = [&[]; mixer::MAX_CHANNELS];
         for (i, (_, w)) in audio.stems.iter().enumerate().take(mixer::MAX_CHANNELS) {
             arr[i] = w.samples();
@@ -1087,19 +1202,35 @@ impl MixerThread {
             stems: &arr[..n],
             mix: audio.mix.samples(),
         };
-        while self.core.is_active() {
+        while self.core.is_active() || out.tail.is_some() {
             let free = out.producer.slots() / 2;
             let filled = RING_FRAMES - free;
             if filled >= target || free < BLOCK {
                 break;
             }
             let mut outcome = RenderOutcome::default();
-            let core = &mut self.core;
-            out.resampler.process(&mut self.block, |buf| {
-                let o = core.render(&src, buf);
-                outcome.reached_end |= o.reached_end;
-                outcome.stopped |= o.stopped;
-            });
+            if self.core.is_active() {
+                // Playing again before the tail was through: carry on from it.
+                out.tail = None;
+                let core = &mut self.core;
+                out.resampler.process(&mut self.block, |buf| {
+                    let o = core.render(&src, buf);
+                    outcome.reached_end |= o.reached_end;
+                    outcome.stopped |= o.stopped;
+                });
+                let left = out.resampler.pending_frames();
+                if (outcome.reached_end || outcome.stopped) && left > 0 {
+                    out.tail = Some(Tail { left, outcome });
+                    outcome = RenderOutcome::default();
+                }
+            } else if let Some(tail) = &mut out.tail {
+                out.resampler.process(&mut self.block, |buf| buf.fill(0.0));
+                tail.left = tail.left.saturating_sub(BLOCK);
+                if tail.left == 0 {
+                    outcome = tail.outcome;
+                    out.discard_tail();
+                }
+            }
             if let Ok(chunk) = out.producer.write_chunk_uninit(BLOCK * 2) {
                 let _ = chunk.fill_from_iter(self.block.iter().copied());
             }
@@ -1119,9 +1250,6 @@ impl MixerThread {
                 ended: outcome.reached_end,
                 stopped: outcome.stopped,
             });
-            if outcome.reached_end || outcome.stopped {
-                break;
-            }
         }
     }
 
@@ -1129,7 +1257,7 @@ impl MixerThread {
     /// sends ticks and handles end-of-track.
     fn follow_device(&mut self) {
         let Some(out) = &self.out else { return };
-        let played = out.played.load(Ordering::Relaxed);
+        let played = out.counters.played.load(Ordering::Relaxed);
         let cur_epoch = self.shared.seek_epoch.load(Ordering::Acquire);
         let mut consumed = false;
         let mut ended = false;
@@ -1197,7 +1325,7 @@ impl MixerThread {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::output::{AudioBackend, FakeBackend, NoDeviceBackend};
+    use crate::audio::output::{AudioBackend, FakeBackend, Feed, NoDeviceBackend, OpenStream};
     use crate::audio::wav;
     use crate::ipc::{
         AnalysisStatus, RecordingSink, SessionStatus, SplitMode, StemInfo, TrackInfo,
@@ -1388,6 +1516,25 @@ mod tests {
         assert_eq!(player.state().session_id, None);
         assert_eq!(MappedWav::live_mappings_under(&dir), 0);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_second_song_reports_its_position_too() {
+        let player = Player::new(Arc::new(RecordingSink::default()), fake_factory(0.25));
+        let (dir_a, a) = fixture(&[StemId::Vocals]);
+        let (dir_b, b) = fixture(&[StemId::Vocals]);
+        for (dir, s) in [(&dir_a, &a), (&dir_b, &b)] {
+            player.load(s, dir).unwrap();
+            player.play().unwrap();
+            let t0 = Instant::now();
+            while player.state().position_sec < 0.05 && t0.elapsed() < Duration::from_secs(3) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(player.state().position_sec >= 0.05, "the playhead moves");
+        }
+        player.unload().unwrap();
+        std::fs::remove_dir_all(dir_a).unwrap();
+        std::fs::remove_dir_all(dir_b).unwrap();
     }
 
     /// Plays half a second of silence on the real default output device.
@@ -1711,7 +1858,7 @@ mod tests {
         mixer: MixerThread,
         shared: Arc<Shared>,
         consumer: rtrb::Consumer<f32>,
-        played: Arc<AtomicU64>,
+        counters: Arc<DeviceCounters>,
         captured: Vec<f32>,
         _tx: Sender<MixerCmd>,
     }
@@ -1720,6 +1867,11 @@ mod tests {
         /// Loads `session` unsplit-or-split as given, opens an output at the
         /// working rate and starts playing.
         fn playing(session: &Session, dir: &Path) -> Rig {
+            Rig::playing_at(RATE, session, dir)
+        }
+
+        /// The same on a device running at `sample_rate`.
+        fn playing_at(sample_rate: u32, session: &Session, dir: &Path) -> Rig {
             let (tx, rx) = mpsc::channel();
             let shared = Arc::new(Shared {
                 state: Mutex::new(PlayerState {
@@ -1730,6 +1882,7 @@ mod tests {
                     },
                     auto_muted: Vec::new(),
                     absent: Vec::new(),
+                    stops: 0,
                 }),
                 heard: AtomicU64::new(0),
                 seek_epoch: AtomicU64::new(0),
@@ -1738,22 +1891,23 @@ mod tests {
             });
             let mut mixer = MixerThread::new(rx, shared.clone());
             let (producer, consumer) = rtrb::RingBuffer::<f32>::new(RING_FRAMES * 2);
-            let played = Arc::new(AtomicU64::new(0));
+            let counters = Arc::new(DeviceCounters::default());
             mixer.handle(MixerCmd::Load(
                 Box::new(Player::open_audio(session, dir).unwrap()),
                 Rig::init(session, 0),
+                0,
             ));
             mixer.handle(MixerCmd::Output(OutputLink {
                 producer,
-                played: played.clone(),
-                sample_rate: RATE,
+                counters: counters.clone(),
+                sample_rate,
             }));
             mixer.handle(MixerCmd::Play);
             Rig {
                 mixer,
                 shared,
                 consumer,
-                played,
+                counters,
                 captured: Vec::new(),
                 _tx: tx,
             }
@@ -1766,6 +1920,7 @@ mod tests {
                 original: session.stems.is_empty(),
                 loop_frames: None,
                 position,
+                playing: false,
             }
         }
 
@@ -1776,7 +1931,12 @@ mod tests {
         /// The device plays `frames` of what is queued.
         fn play_out(&mut self, frames: usize) {
             let mut buf = vec![0f32; frames * 2];
-            crate::audio::output::fill_device_buffer(&mut buf, 2, &mut self.consumer, &self.played);
+            crate::audio::output::fill_device_buffer(
+                &mut buf,
+                2,
+                &mut self.consumer,
+                &self.counters,
+            );
             self.captured.extend_from_slice(&buf);
             self.mixer.follow_device();
         }
@@ -1872,6 +2032,290 @@ mod tests {
         assert_eq!(rig.mixer.core.position(), 0);
 
         drop(rig);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Largest change between neighbouring samples of the left channel.
+    fn largest_step(captured: &[f32]) -> f32 {
+        let mut largest = 0f32;
+        let mut last: Option<f32> = None;
+        for frame in captured.as_chunks::<2>().0 {
+            if let Some(last) = last {
+                largest = largest.max((frame[0] - last).abs());
+            }
+            last = Some(frame[0]);
+        }
+        largest
+    }
+
+    #[test]
+    fn pausing_on_a_48_khz_device_neither_clicks_nor_leaves_audio_behind() {
+        let (dir, s) = fixture(&[StemId::Vocals, StemId::Instrumental]);
+        let (silent_dir, silent) = fixture(&[]);
+        wav::write_working(&silent_dir.join("mix.wav"), &[0.0; 22_050 * 2]).unwrap();
+        // Pausing after different amounts of audio stops the resampler at
+        // different points of its input block.
+        for blocks_before_pause in 8..40 {
+            let mut rig = Rig::playing_at(48_000, &s, &dir);
+            for _ in 0..blocks_before_pause {
+                rig.play_out(BLOCK);
+                rig.mixer.render_ahead();
+            }
+            rig.mixer.handle(MixerCmd::Pause);
+            while rig.mixer.is_busy() {
+                rig.mixer.render_ahead();
+                rig.play_out(BLOCK);
+            }
+            rig.play_out(BLOCK); // nothing left: the device plays silence
+            // Fading 0.55 out over 10 ms takes steps of about 0.001.
+            let click = largest_step(&rig.captured);
+            assert!(click < 0.01, "{blocks_before_pause}: step {click}");
+
+            // Another song, stopped in full flight: nothing of the first one
+            // is heard once what was already queued has played.
+            rig.mixer.handle(MixerCmd::Play);
+            rig.mixer.render_ahead();
+            rig.mixer.handle(MixerCmd::Load(
+                Box::new(Player::open_audio(&silent, &silent_dir).unwrap()),
+                Rig::init(&silent, 0),
+                0,
+            ));
+            rig.play_out(rig.queued());
+            rig.captured.clear();
+            rig.mixer.handle(MixerCmd::Play);
+            for _ in 0..8 {
+                rig.mixer.render_ahead();
+                rig.play_out(BLOCK);
+            }
+            assert_eq!(rig.audible_frames(), 0, "{blocks_before_pause}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(silent_dir).unwrap();
+    }
+
+    #[test]
+    fn a_song_plays_to_its_last_frame_on_a_48_khz_device() {
+        let (dir, s) = fixture(&[StemId::Vocals, StemId::Instrumental]);
+        // From different starting points, so that the song ends at different
+        // points of the resampler's input block.
+        for start in (0..256).step_by(32) {
+            let mut rig = Rig::playing_at(48_000, &s, &dir);
+            rig.mixer.handle(MixerCmd::Seek(start, 0));
+            while lock(&rig.shared.state).playback.playing {
+                rig.mixer.render_ahead();
+                rig.play_out(BLOCK);
+            }
+            let expected = (22_050 - start as usize) * 48_000 / 44_100;
+            // The filter rings for a few more samples after the end.
+            let extra = rig.audible_frames() as i64 - expected as i64;
+            assert!((0..100).contains(&extra), "from {start}: {extra}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn render_ahead_follows_the_size_of_the_device_callback() {
+        let (dir, s) = fixture(&[StemId::Vocals, StemId::Instrumental]);
+        for period in [128, 480, 2_048, 4_096] {
+            let mut rig = Rig::playing(&s, &dir);
+            // Streams start running before there is anything to play.
+            rig.play_out(period);
+            rig.captured.clear();
+            rig.mixer.render_ahead();
+            assert!(rig.queued() < RING_FRAMES);
+            for _ in 0..(20_000 / period) {
+                rig.play_out(period);
+                rig.mixer.render_ahead();
+            }
+            let played = rig.captured.len() / 2;
+            assert_eq!(rig.audible_frames(), played, "a gap at {period} frames");
+        }
+        // Small callbacks keep the short delay that makes the mixer feel direct.
+        let mut rig = Rig::playing(&s, &dir);
+        rig.play_out(128);
+        rig.mixer.render_ahead();
+        assert!(rig.queued() <= RATE as usize * AHEAD_MS / 1000 + BLOCK);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_loop_set_behind_queued_audio_leaves_player_and_mixer_agreeing() {
+        let (dir, s) = fixture(&[StemId::Vocals, StemId::Instrumental]);
+        let mut rig = Rig::playing(&s, &dir);
+        for _ in 0..8 {
+            rig.mixer.render_ahead();
+            rig.play_out(BLOCK);
+        }
+        rig.mixer.handle(MixerCmd::Pause);
+        rig.mixer.render_ahead();
+        while rig.mixer.core.is_active() {
+            rig.play_out(BLOCK);
+            rig.mixer.render_ahead();
+        }
+        // A loop end between what is heard and what is already rendered: only
+        // the mixer sees that the head is past it.
+        let heard = rig.shared.heard.load(Ordering::Relaxed);
+        let rendered = rig.mixer.core.position();
+        let end = heard + (rendered - heard) / 2;
+        rig.mixer.handle(MixerCmd::Loop(Some((0, end))));
+        assert!(rig.mixer.core.position() < end);
+        while rig.mixer.is_busy() {
+            rig.mixer.render_ahead();
+            rig.play_out(BLOCK);
+        }
+        assert_eq!(
+            rig.shared.heard.load(Ordering::Relaxed),
+            rig.mixer.core.position()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn restarting_a_song_that_just_ended_is_not_undone_by_its_old_end() {
+        let (dir, s) = fixture(&[StemId::Vocals]);
+        let mut rig = Rig::playing(&s, &dir);
+        while !rig.mixer.core.has_ended() {
+            rig.mixer.render_ahead();
+            rig.play_out(BLOCK);
+        }
+        assert!(rig.queued() > 0);
+        // Pause and play while the end is still queued for the device.
+        rig.mixer.handle(MixerCmd::Pause);
+        rig.mixer.handle(MixerCmd::Play);
+        for _ in 0..16 {
+            rig.mixer.render_ahead();
+            rig.play_out(BLOCK);
+        }
+        assert!(lock(&rig.shared.state).playback.playing);
+        assert!(rig.mixer.core.is_playing());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Waits up to three seconds for the play head to satisfy `reached`.
+    fn wait_for_position(player: &Player, reached: impl Fn(f64) -> bool) -> f64 {
+        let t0 = Instant::now();
+        loop {
+            let position = player.state().position_sec;
+            if reached(position) || t0.elapsed() > Duration::from_secs(3) {
+                return position;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn moving_a_loop_behind_the_head_moves_the_head_but_seeking_past_it_does_not() {
+        let player = Player::new(Arc::new(RecordingSink::default()), fake_factory(0.25));
+        let (dir, s) = fixture(&[StemId::Vocals]);
+        let range = Some(LoopRange {
+            start_sec: 0.05,
+            end_sec: 0.15,
+        });
+        player.load(&s, &dir).unwrap();
+
+        // Paused: the head moves to the loop start.
+        player.seek(0.3).unwrap();
+        player.set_loop(range).unwrap();
+        assert!((player.state().position_sec - 0.05).abs() < 1e-3);
+
+        // Seeking past the loop and playing runs on from there, also when a
+        // re-split swaps the files in the meantime.
+        player.play().unwrap();
+        player.seek(0.2).unwrap();
+        let position = wait_for_position(&player, |p| p > 0.22);
+        assert!(position > 0.22, "{position}");
+        player.detach(&s.id).unwrap();
+        player.reattach(&s, &dir);
+        player.play().unwrap();
+        let position = wait_for_position(&player, |p| p > 0.25);
+        assert!(position > 0.25, "{position}");
+
+        // Setting the loop while playing brings the head back at once, and
+        // audio queued before that does not move it out again.
+        player.set_loop(range).unwrap();
+        let mut position = player.state().position_sec;
+        for _ in 0..40 {
+            assert!((0.05..0.16).contains(&position), "{position}");
+            thread::sleep(Duration::from_millis(5));
+            position = player.state().position_sec;
+        }
+        player.unload().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn play_while_detached_starts_once_the_files_are_back() {
+        let player = Player::new(Arc::new(RecordingSink::default()), fake_factory(0.25));
+        let (dir, s) = fixture(&[StemId::Vocals, StemId::Instrumental]);
+        player.load(&s, &dir).unwrap();
+        player.seek(0.1).unwrap();
+        assert!(player.detach(&s.id).unwrap());
+        player.play().unwrap();
+        player.reattach(&s, &dir);
+        assert!(player.state().playing);
+        let position = wait_for_position(&player, |p| p > 0.15);
+        assert!(position > 0.15, "{position}");
+
+        // Paused again before the files are back: stays silent.
+        player.detach(&s.id).unwrap();
+        player.play().unwrap();
+        player.pause();
+        player.reattach(&s, &dir);
+        let before = player.state();
+        assert!(!before.playing);
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(player.state().position_sec, before.position_sec);
+        player.unload().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A device that takes a while to open.
+    struct SlowToOpen(FakeBackend);
+
+    impl AudioBackend for SlowToOpen {
+        fn open(&mut self, feed: Feed) -> Result<OpenStream, String> {
+            thread::sleep(Duration::from_millis(400));
+            self.0.open(feed)
+        }
+        fn default_device_id(&mut self) -> Option<String> {
+            self.0.default_device_id()
+        }
+    }
+
+    #[test]
+    fn pause_load_and_unload_overrule_a_play_waiting_for_the_device() {
+        let (dir, s) = fixture(&[StemId::Vocals]);
+        let factory: BackendFactory = Arc::new(|| {
+            Box::new(SlowToOpen(FakeBackend {
+                sample_rate: 48_000,
+                speed: 0.25,
+                captured: Arc::new(Mutex::new(Vec::new())),
+            })) as Box<dyn AudioBackend>
+        });
+        type Action = fn(&Player, &Session, &Path);
+        let actions: [(&str, bool, Action); 4] = [
+            ("pause", false, |player, _, _| player.pause()),
+            ("load", false, |player, s, dir| {
+                player.load(s, dir).unwrap();
+            }),
+            ("unload", false, |player, _, _| player.unload().unwrap()),
+            ("pause, then play", true, |player, _, _| {
+                player.pause();
+                player.play().unwrap();
+            }),
+        ];
+        for (name, plays, action) in actions {
+            let player = Player::new(Arc::new(RecordingSink::default()), factory.clone());
+            player.load(&s, &dir).unwrap();
+            thread::scope(|scope| {
+                let pending = scope.spawn(|| player.play());
+                thread::sleep(Duration::from_millis(100));
+                action(&player, &s, &dir);
+                pending.join().unwrap().unwrap();
+            });
+            assert_eq!(player.state().playing, plays, "after {name}");
+            player.unload().unwrap();
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

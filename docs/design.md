@@ -213,7 +213,10 @@ Dragging a label out carries a picture of that strip of tape with it.
 
 Dragging along the ruler marks a section to loop: a `--lamp` bar along the
 bottom of the ruler and a faint wash down the lanes. Its edges can be
-dragged. A click without a drag just moves the playhead.
+dragged. A click without a drag just moves the playhead. Past the end of the
+section, playback carries on to the end of the song. Marking or moving a
+section so that it ends before the playhead brings the playhead back to the
+start of the section.
 
 Transport, left to right: Play/Pause (58 x 42 raised key, solid glyph), the
 time (27px, 88% width, tabular) with the total after it in `--ink-3`, "Loop"

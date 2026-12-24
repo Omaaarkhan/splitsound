@@ -8,12 +8,13 @@
 //! a cancelled or failed export never leaves a partial file under the final
 //! name.
 
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::audio::db_to_gain;
 use crate::error::{Error, ErrorCode, Result};
 use crate::progress::{Progress, check_cancelled};
+use crate::wav::sync_file;
 
 /// Output format; `ExportFormat` in the UI contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -318,48 +319,85 @@ impl flacenc::source::Source for MixFlacSource<'_> {
     }
 }
 
-fn finish_flac_source<S: flacenc::source::Source>(
-    source: S,
-    frames: usize,
+/// The start of a FLAC file: the marker and the STREAMINFO block.
+fn flac_header(info: &flacenc::component::StreamInfo) -> Result<Vec<u8>> {
+    use flacenc::component::BitRepr;
+    // Last metadata block, type 0 (STREAMINFO), 34 bytes long.
+    let mut header = b"fLaC\x80\x00\x00\x22".to_vec();
+    let mut body = flacenc::bitsink::ByteSink::new();
+    info.write(&mut body)
+        .map_err(|e| Error::internal(format!("flac header: {e}")))?;
+    header.extend_from_slice(body.as_slice());
+    if info.max_frame_size() == 0 {
+        // No frames: flacenc leaves the smallest frame size at its initial
+        // huge value; 0 means unknown.
+        header[12..15].fill(0);
+    }
+    Ok(header)
+}
+
+/// Encodes `source` to `dst` as FLAC. Every block is written before the next
+/// one is read, so the memory used does not depend on the length.
+fn write_flac_source<S: flacenc::source::Source>(
+    mut source: S,
     dst: &Path,
     progress: &dyn Progress,
 ) -> Result<()> {
-    use flacenc::component::BitRepr;
+    use flacenc::component::{BitRepr, StreamInfo};
     use flacenc::error::Verify;
+    use flacenc::source::{Context, FrameBuf};
     let config = flacenc::config::Encoder::default()
         .into_verified()
         .map_err(|(_, e)| Error::internal(format!("flac config: {e}")))?;
-    let stream = match flacenc::encode_with_fixed_block_size(&config, source, config.block_size) {
-        Ok(s) => s,
-        Err(_) if progress.is_cancelled() => return Err(Error::cancelled()),
-        Err(e) => return Err(Error::internal(format!("flac encode: {e}"))),
-    };
-    check_cancelled(progress)?;
-    let mut sink = flacenc::bitsink::ByteSink::with_capacity(frames.saturating_mul(4));
-    stream
-        .write(&mut sink)
-        .map_err(|e| Error::internal(format!("flac write: {e}")))?;
-    // Release the encoded AST before writing bytes to disk (cuts peak RAM ~45%).
-    drop(stream);
-    let mut bytes = sink.into_inner();
-    // flacenc records the short final block as the stream's minimum block
-    // size. The FLAC format defines that field as excluding the last block
-    // (RFC 9639, section 8.2); with min != max a decoder takes the stream
-    // for variable-blocksize, and Symphonia then fails to read it. Every
-    // block but the last has the fixed size, so set min = max.
-    let is_streaminfo_first = bytes.len() >= 12 && &bytes[0..4] == b"fLaC" && bytes[4] & 0x7F == 0;
-    if is_streaminfo_first && frames > config.block_size {
-        let (min, max) = bytes[8..12].split_at_mut(2);
-        min.copy_from_slice(max);
-    }
-    check_cancelled(progress)?;
+    let block_size = config.block_size;
+    let (channels, bits) = (source.channels(), source.bits_per_sample());
+    let mut info = StreamInfo::new(source.sample_rate(), channels, bits)
+        .map_err(|e| Error::internal(format!("flac stream: {e}")))?;
+    let block = FrameBuf::with_size(channels, block_size)
+        .map_err(|e| Error::internal(format!("flac buffer: {e}")))?;
+    // The context counts the samples and hashes them as they are read.
+    let mut input = (block, Context::new(bits, channels));
+
     let werr = |e: std::io::Error| Error::from_write(&e, dst);
     let (tmp, file) = crate::wav::create_temp_sibling(dst).map_err(werr)?;
     let mut out = BufWriter::with_capacity(1 << 18, file);
-    out.write_all(&bytes).map_err(werr)?;
-    drop(bytes);
-    let file = out.into_inner().map_err(|e| werr(e.into_error()))?;
-    file.sync_all().map_err(werr)?;
+    // Holds the place of the real header, which is only known at the end.
+    out.write_all(&flac_header(&info)?).map_err(werr)?;
+    let mut encoded = flacenc::bitsink::ByteSink::new();
+    let mut frame_number = 0;
+    loop {
+        check_cancelled(progress)?;
+        let read = match source.read_samples(block_size, &mut input) {
+            Ok(read) => read,
+            Err(_) if progress.is_cancelled() => return Err(Error::cancelled()),
+            Err(e) => return Err(Error::internal(format!("flac input: {e}"))),
+        };
+        if read == 0 {
+            break;
+        }
+        let frame = flacenc::encode_fixed_size_frame(&config, &input.0, frame_number, &info)
+            .map_err(|e| Error::internal(format!("flac encode: {e}")))?;
+        info.update_frame_info(&frame);
+        encoded.clear();
+        frame
+            .write(&mut encoded)
+            .map_err(|e| Error::internal(format!("flac write: {e}")))?;
+        out.write_all(encoded.as_slice()).map_err(werr)?;
+        frame_number += 1;
+    }
+
+    let context = &input.1;
+    info.set_total_samples(context.total_samples());
+    info.set_md5_digest(&context.md5_digest());
+    // The smallest block size excludes the short last block (RFC 9639,
+    // section 8.2). If it differed from the largest, a decoder would take the
+    // stream for variable-blocksize, and Symphonia then fails to read it.
+    info.set_block_sizes(block_size, block_size)
+        .map_err(|e| Error::internal(format!("flac stream: {e}")))?;
+    let mut file = out.into_inner().map_err(|e| werr(e.into_error()))?;
+    file.seek(SeekFrom::Start(0)).map_err(werr)?;
+    file.write_all(&flac_header(&info)?).map_err(werr)?;
+    sync_file(&file).map_err(werr)?;
     drop(file);
     tmp.persist(dst).map_err(werr)
 }
@@ -425,7 +463,7 @@ fn stream_mp3_chunks(
         .map_err(|e| err(&e))?;
     out.write_all(&enc_buf).map_err(werr)?;
     let file = out.into_inner().map_err(|e| werr(e.into_error()))?;
-    file.sync_all().map_err(werr)?;
+    sync_file(&file).map_err(werr)?;
     drop(file);
     tmp.persist(dst).map_err(werr)
 }
@@ -490,12 +528,11 @@ pub fn export_audio(
             write_wav_pcm(&mut out, samples, channels, sample_rate, bits, progress)
                 .map_err(werr)??;
             let file = out.into_inner().map_err(|e| werr(e.into_error()))?;
-            file.sync_all().map_err(werr)?;
+            sync_file(&file).map_err(werr)?;
             drop(file);
             tmp.persist(dst).map_err(werr)
         }
         ExportFormat::Flac => {
-            let frames = samples.len() / usize::from(channels);
             let source = FlacSource {
                 samples,
                 channels: usize::from(channels),
@@ -504,7 +541,7 @@ pub fn export_audio(
                 scratch: Vec::new(),
                 progress,
             };
-            finish_flac_source(source, frames, dst, progress)
+            write_flac_source(source, dst, progress)
         }
         ExportFormat::Mp3 => {
             let chunk_len =
@@ -601,12 +638,11 @@ pub fn export_mixdown_streaming(
                 .map_err(werr)??;
             }
             let file = out.into_inner().map_err(|e| werr(e.into_error()))?;
-            file.sync_all().map_err(werr)?;
+            sync_file(&file).map_err(werr)?;
             drop(file);
             tmp.persist(dst).map_err(werr)
         }
         ExportFormat::Flac => {
-            let frames = total_samples / 2;
             let source = MixFlacSource {
                 active,
                 total_samples,
@@ -616,7 +652,7 @@ pub fn export_mixdown_streaming(
                 scratch: Vec::new(),
                 progress,
             };
-            finish_flac_source(source, frames, dst, progress)
+            write_flac_source(source, dst, progress)
         }
         ExportFormat::Mp3 => {
             let chunk_len = (sample_rate as usize * 2).max(2);
@@ -799,6 +835,89 @@ mod tests {
         assert!(worst <= 1.0 / 8_388_608.0, "{worst}");
         // It really is compressed.
         assert!(std::fs::metadata(&p).unwrap().len() < (x.len() * 3) as u64 / 2);
+    }
+
+    /// Decodes a FLAC file to the end and returns whether the audio matches
+    /// the MD5 and the frame count in its header.
+    fn flac_checks_out(path: &Path, frames: usize) -> bool {
+        use symphonia::core::codecs::audio::AudioDecoderOptions;
+        let file = std::fs::File::open(path).unwrap();
+        let stream =
+            symphonia::core::io::MediaSourceStream::new(Box::new(file), Default::default());
+        let mut format = symphonia::default::get_probe()
+            .probe(
+                &Default::default(),
+                stream,
+                Default::default(),
+                Default::default(),
+            )
+            .unwrap();
+        let track = &format.tracks()[0];
+        assert_eq!(track.num_frames, Some(frames as u64));
+        let params = track.codec_params.as_ref().unwrap().audio().unwrap();
+        let mut decoder = symphonia::default::get_codecs()
+            .make_audio_decoder(params, &AudioDecoderOptions::default().verify(true))
+            .unwrap();
+        while let Some(packet) = format.next_packet().unwrap() {
+            decoder.decode(&packet).unwrap();
+        }
+        decoder.finalize().verify_ok == Some(true)
+    }
+
+    #[test]
+    fn flac_written_block_by_block_equals_flac_encoded_in_one_go() {
+        use flacenc::component::BitRepr;
+        use flacenc::error::Verify;
+        let dir = TempDir::new("export-flac-stream");
+        let config = flacenc::config::Encoder::default().into_verified().unwrap();
+        let block = config.block_size;
+        for channels in [1u16, 2] {
+            for frames in [1, 100, block - 1, block, block + 1, 5 * block + 77] {
+                let mut x = tone(frames, 0.4);
+                x.truncate(frames * usize::from(channels));
+                let p = dir.path().join(format!("{frames}-{channels}.flac"));
+                export_audio(&x, channels, 44_100, ExportFormat::Flac, &p, &NoProgress).unwrap();
+                assert!(flac_checks_out(&p, frames), "{frames} x {channels}");
+
+                let source = FlacSource {
+                    samples: &x,
+                    channels: usize::from(channels),
+                    sample_rate: 44_100,
+                    pos: 0,
+                    scratch: Vec::new(),
+                    progress: &NoProgress,
+                };
+                let whole = flacenc::encode_with_fixed_block_size(&config, source, block).unwrap();
+                let mut sink = flacenc::bitsink::ByteSink::new();
+                whole.write(&mut sink).unwrap();
+                let mut expected = sink.into_inner();
+                // The smallest block size, which flacenc takes from the short
+                // last block.
+                expected[8..10].copy_from_slice(&(block as u16).to_be_bytes());
+                assert!(
+                    std::fs::read(&p).unwrap() == expected,
+                    "{frames} x {channels}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cancelling_a_flac_export_midway_leaves_no_file() {
+        /// Cancels itself after being asked a few times.
+        struct CancelLater(std::sync::atomic::AtomicU32);
+        impl Progress for CancelLater {
+            fn is_cancelled(&self) -> bool {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 6
+            }
+        }
+        let dir = TempDir::new("export-flac-cancel");
+        let x = tone(100_000, 0.4);
+        let p = dir.path().join("a.flac");
+        let progress = CancelLater(Default::default());
+        let err = export_audio(&x, 2, 44_100, ExportFormat::Flac, &p, &progress).unwrap_err();
+        assert!(err.is_cancelled());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[cfg(feature = "mp3")]

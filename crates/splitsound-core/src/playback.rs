@@ -96,7 +96,22 @@ pub mod resample {
             self.in_rate == self.out_rate
         }
 
-        /// Forgets all history (after a device change).
+        /// Output frames needed to play out the input pulled so far. The
+        /// converter reads ahead of what it outputs, so when the source stops,
+        /// its last few milliseconds only come out if this many more frames
+        /// are processed with silence as input. Zero when the rates are equal.
+        pub fn pending_frames(&self) -> usize {
+            if self.is_passthrough() {
+                return 0;
+            }
+            // The kernel reaches `HALF - 1` frames back, so an output frame
+            // hears buffered input until it is that far past the last one.
+            let input = (self.hist_l.len() + HALF - 1) as f64 - self.pos;
+            (input / self.step).ceil().max(0.0) as usize
+        }
+
+        /// Forgets all history (after a device change, or once the source has
+        /// stopped and been played out).
         pub fn reset(&mut self) {
             self.hist_l.clear();
             self.hist_r.clear();
@@ -433,7 +448,25 @@ pub mod mixer {
     #[derive(Debug, Clone, Copy)]
     struct Jump {
         from: u64,
+        /// Frames of the crossfade still to render.
         left: u32,
+        /// Length of the whole crossfade; never 0.
+        len: u32,
+    }
+
+    impl Jump {
+        fn new(from: u64, len: u32) -> Self {
+            Jump {
+                from,
+                left: len,
+                len,
+            }
+        }
+
+        /// True once part of the crossfade has been rendered.
+        fn has_started(&self) -> bool {
+            self.left < self.len
+        }
     }
 
     /// What happened during one [`MixerCore::render`] call.
@@ -463,6 +496,9 @@ pub mod mixer {
         pos: u64,
         loop_range: Option<(u64, u64)>,
         jump: Option<Jump>,
+        /// Where to jump next, once `jump` has faded out. Only set while
+        /// there is a `jump`.
+        next_jump: Option<u64>,
         ended: bool,
         /// Peak per channel, then the master, since the last `take_meters`.
         meters: [f32; MAX_CHANNELS + 1],
@@ -488,6 +524,7 @@ pub mod mixer {
                 pos: 0,
                 loop_range: None,
                 jump: None,
+                next_jump: None,
                 ended: false,
                 meters: [0.0; MAX_CHANNELS + 1],
                 smooth_k: (1.0 - (-1.0 / (GAIN_TAU_SEC * RATE as f64)).exp()) as f32,
@@ -505,8 +542,10 @@ pub mod mixer {
             self.len
         }
 
+        /// Where playback is, or where it is about to jump to when a seek is
+        /// still waiting for the previous one to fade out.
         pub fn position(&self) -> u64 {
-            self.pos
+            self.next_jump.unwrap_or(self.pos).min(self.len)
         }
 
         pub fn is_playing(&self) -> bool {
@@ -606,14 +645,12 @@ pub mod mixer {
             self.ended = ended;
         }
 
+        /// Starts playing from the current position, or from the start (of the
+        /// loop, if there is one) at the end of the track. A position past the
+        /// loop is kept: playback then runs on to the end of the track.
         pub fn play(&mut self) {
-            if self.ended || self.pos >= self.len {
-                self.pos = self.loop_range.map_or(0, |(a, _)| a);
-            }
-            if let Some((a, b)) = self.loop_range
-                && self.pos >= b
-            {
-                self.pos = a;
+            if self.ended || self.position() >= self.len {
+                self.seek(self.loop_range.map_or(0, |(a, _)| a));
             }
             self.ended = false;
             self.playing = true;
@@ -628,34 +665,70 @@ pub mod mixer {
         /// device disappeared).
         pub fn stop_now(&mut self) {
             self.playing = false;
-            self.transport = 0.0;
-            self.jump = None;
+            self.silence();
         }
 
-        /// Moves the read head. While audible this crossfades from the old
-        /// position, so it never clicks.
+        /// Ends the transport and any crossfade, leaving the head where it was
+        /// going.
+        fn silence(&mut self) {
+            self.transport = 0.0;
+            self.pos = self.position();
+            self.jump = None;
+            self.next_jump = None;
+        }
+
+        /// Moves the read head, inside or outside the loop. While audible this
+        /// crossfades from the old position. Seeks that come faster than the
+        /// crossfade (scrubbing) wait for the one being heard to finish, and
+        /// only the latest of them is played, so it never clicks.
         pub fn seek(&mut self, frame: u64) {
             let frame = frame.min(self.len);
-            if self.audible() && frame != self.pos {
-                self.jump = Some(Jump {
-                    from: self.pos,
-                    left: JUMP_FADE_FRAMES,
-                });
-            }
-            self.pos = frame;
             self.ended = false;
+            match self.jump {
+                Some(jump) if jump.has_started() => self.next_jump = Some(frame),
+                // Nothing of the previous target has been heard yet: go
+                // straight to the new one, still fading from the old position.
+                Some(_) => self.pos = frame,
+                None => {
+                    if self.audible() && frame != self.pos {
+                        self.jump = Some(Jump::new(self.pos, JUMP_FADE_FRAMES));
+                    }
+                    self.pos = frame;
+                }
+            }
+        }
+
+        /// Goes back to the loop start `a` after the head reached the loop end.
+        fn wrap_loop(&mut self, a: u64) {
+            // Fade out what follows the loop. A loop that ends where the track
+            // ends has nothing after it and is joined directly, which is
+            // seamless for a song made to loop.
+            let tail = (self.len - self.pos).min(u64::from(JUMP_FADE_FRAMES)) as u32;
+            if tail == 0 {
+                self.pos = a;
+            } else if self.jump.is_none() {
+                self.jump = Some(Jump::new(self.pos, tail));
+                self.pos = a;
+            } else if self.next_jump.is_none() {
+                // Still fading in from a seek just before the loop end.
+                self.next_jump = Some(a);
+            }
         }
 
         /// Sets or clears the loop. `end` is clamped to the track; a range
-        /// shorter than 10 ms is treated as no loop. If the play head is past
-        /// the new loop's end it jumps (click-free) to the loop start.
+        /// shorter than 10 ms is treated as no loop. If the play head is at or
+        /// past the new loop's end it jumps (click-free) to the loop start.
+        ///
+        /// Playback wraps when the head reaches the loop end from inside. A
+        /// head that is later moved past the end ([`MixerCore::seek`]) plays on
+        /// to the end of the track.
         pub fn set_loop(&mut self, range: Option<(u64, u64)>) {
             self.loop_range = range.and_then(|(a, b)| {
                 let b = b.min(self.len);
                 (b > a && b - a >= RATE as u64 / 100).then_some((a, b))
             });
             if let Some((a, b)) = self.loop_range
-                && self.pos >= b
+                && self.position() >= b
             {
                 self.seek(a);
             }
@@ -852,21 +925,15 @@ pub mod mixer {
                         f += run;
                         self.pos += run as u64;
                         if let Some((a, b)) = self.loop_range
-                            && self.pos >= b
+                            && self.pos == b
                         {
-                            self.jump = Some(Jump {
-                                from: self.pos,
-                                left: JUMP_FADE_FRAMES,
-                            });
-                            self.pos = a;
+                            self.wrap_loop(a);
                             continue;
                         }
                         if self.pos >= self.len {
-                            self.pos = self.len;
                             self.ended = true;
                             self.playing = false;
-                            self.transport = 0.0;
-                            self.jump = None;
+                            self.silence();
                             outcome.reached_end = true;
                             break;
                         }
@@ -880,8 +947,7 @@ pub mod mixer {
                 } else {
                     self.transport -= t_step;
                     if self.transport <= 1e-6 {
-                        self.transport = 0.0;
-                        self.jump = None;
+                        self.silence();
                         outcome.stopped = true;
                         break;
                     }
@@ -938,7 +1004,7 @@ pub mod mixer {
 
                 // Fading-out head of a seek or loop wrap.
                 if let Some(mut j) = self.jump {
-                    let w = j.left as f32 / JUMP_FADE_FRAMES as f32;
+                    let w = j.left as f32 / j.len as f32;
                     let (ol, or) = self.mixed_frame(src, j.from);
                     l = l * (1.0 - w) + ol * w;
                     r = r * (1.0 - w) + or * w;
@@ -960,21 +1026,22 @@ pub mod mixer {
                 self.pos += 1;
 
                 if let Some((a, b)) = self.loop_range
-                    && self.pos >= b
+                    && self.pos == b
                 {
-                    self.jump = Some(Jump {
-                        from: self.pos,
-                        left: JUMP_FADE_FRAMES,
-                    });
-                    self.pos = a;
-                    continue;
+                    self.wrap_loop(a);
                 }
-                if self.pos >= self.len {
-                    self.pos = self.len;
+                if self.jump.is_none()
+                    && let Some(target) = self.next_jump.take()
+                {
+                    self.jump = Some(Jump::new(self.pos, JUMP_FADE_FRAMES));
+                    self.pos = target;
+                }
+                // A seek that lands on (or just before) the end still fades
+                // out the old position first.
+                if self.pos >= self.len && self.jump.is_none() {
                     self.ended = true;
                     self.playing = false;
-                    self.transport = 0.0;
-                    self.jump = None;
+                    self.silence();
                     outcome.reached_end = true;
                     break;
                 }
