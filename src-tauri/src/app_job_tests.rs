@@ -807,3 +807,117 @@ fn starting_removes_what_an_earlier_run_was_still_deleting() {
     wait_until("the clean-up", || trash.iter().all(|dir| !dir.exists()));
     assert!(engine.is_dir());
 }
+
+#[test]
+fn quitting_is_only_questioned_while_there_is_work_to_lose() {
+    let release = Arc::new(AtomicBool::new(false));
+    let release_hook = release.clone();
+    let exporting = Arc::new(AtomicBool::new(false));
+    let exporting_hook = exporting.clone();
+    let f = Fixture::new(Hooks {
+        split: Some(Box::new(move |_, cancel| {
+            while !release_hook.load(Ordering::SeqCst) && !cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            None
+        })),
+        export: Some(Box::new(move |_, cancel| {
+            exporting_hook.store(true, Ordering::SeqCst);
+            while !cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Some(Err(EngineError::cancelled()))
+        })),
+        ..Default::default()
+    });
+    let id = f.import("song.wav");
+    let queued = f.import("queued.wav");
+    // An instrument scan is redone at the next start, so it doesn't count.
+    assert!(!f.core.has_active_work());
+
+    f.start_split(&id);
+    assert!(f.core.has_active_work());
+    f.start_split(&queued);
+    f.core.cancel_split(&queued).unwrap();
+    release.store(true, Ordering::SeqCst);
+    f.wait_for("the split", &id, |s| s.status == SessionStatus::Ready);
+    wait_until("the worker to rest", || !f.core.has_active_work());
+
+    let out = f.root.join("exports");
+    fs::create_dir(&out).unwrap();
+    std::thread::scope(|scope| {
+        let export = scope.spawn(|| f.core.export_stems(&id, export_options(&out, BOTH, false)));
+        wait_for_flag(&exporting);
+        assert!(f.core.has_active_work());
+        f.core.cancel_export();
+        assert!(export.join().unwrap().is_err());
+    });
+    assert!(!f.core.has_active_work());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_split_keeps_the_computer_awake() {
+    let (awake, awake_hook) = {
+        let flag = Arc::new(AtomicBool::new(false));
+        (flag.clone(), flag)
+    };
+    let f = Fixture::new(Hooks {
+        split: Some(Box::new(move |_, _| {
+            let assertion = format!("caffeinate -i -w {}", std::process::id());
+            let found = std::process::Command::new("/usr/bin/pgrep")
+                .args(["-f", &assertion])
+                .output()
+                .unwrap();
+            awake_hook.store(found.status.success(), Ordering::SeqCst);
+            None
+        })),
+        ..Default::default()
+    });
+    let id = f.import("song.wav");
+    f.split_and_wait(&id);
+    assert!(awake.load(Ordering::SeqCst));
+}
+
+#[test]
+fn time_left_measures_the_download_and_the_split_separately() {
+    // A download five times slower than planned: it takes up 40% of the bar
+    // and 100 s, the split the other 60% and 60 s.
+    let start = Instant::now();
+    let at = |secs: f64| start + Duration::from_secs_f64(secs);
+    let mut left = TimeLeft::new(start, 0.4, 60.0);
+    assert_eq!(left.update(at(0.0), SplitStage::Downloading, 0.0), None);
+    let mut last = None;
+    for second in 1..=100 {
+        let t = f64::from(second);
+        last = left.update(at(t), SplitStage::Downloading, 0.4 * t / 100.0);
+        if let Some(estimate) = last {
+            let actual = 160.0 - t;
+            assert!((estimate - actual).abs() < 5.0, "{estimate} at {t} s");
+        }
+    }
+    assert!(last.is_some());
+
+    // The download says nothing about the speed of the split.
+    assert_eq!(left.update(at(100.0), SplitStage::Preparing, 0.4), None);
+    let mut first = None;
+    for second in 1..=60 {
+        let t = f64::from(second);
+        let fraction = 0.4 + 0.6 * t / 60.0;
+        let estimate = left.update(at(100.0 + t), SplitStage::Separating, fraction);
+        if let (None, Some(estimate)) = (first, estimate) {
+            let actual = 60.0 - t;
+            assert!(
+                (estimate - actual).abs() <= actual * 0.25,
+                "{estimate} with {actual} s left"
+            );
+            first = Some(estimate);
+        }
+    }
+    assert!(first.is_some());
+
+    // Without a download, the rate counts from the start.
+    let mut left = TimeLeft::new(start, 0.0, 60.0);
+    let estimate = left.update(at(10.0), SplitStage::Separating, 0.25).unwrap();
+    assert!((estimate - 30.0).abs() < 1e-6);
+}

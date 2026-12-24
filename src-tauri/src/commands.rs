@@ -332,9 +332,16 @@ pub(crate) async fn check_for_update(
 
 #[tauri::command]
 pub(crate) async fn install_update(
+    core: Core<'_>,
     app: AppHandle,
     updater: State<'_, crate::updates::Updates>,
 ) -> IpcResult<()> {
+    // Installing restarts the app, on Windows without asking anyone.
+    if core.has_active_work() {
+        return Err(IpcError::busy(
+            "A split or an export is still running. Update when it has finished, or cancel it first.",
+        ));
+    }
     updater.install(&app).await
 }
 

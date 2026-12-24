@@ -8,6 +8,7 @@
 //! - [`library`]: sessions on disk. [`worker`]: the split and scan queues.
 //! - [`audio`]: WAV I/O, memory-mapped stems, the mixer, resampler, output.
 //! - [`engine`]: the engine trait, the mock, and the real adapter stub.
+//! - `closing`: the question before quitting while work is in progress.
 //! - [`settings`], [`artwork`], [`open_files`], [`onnxruntime`], [`util`].
 //!
 //! [`run`] wires it all into a Tauri app.
@@ -15,10 +16,12 @@
 pub mod app;
 pub mod artwork;
 pub mod audio;
+mod closing;
 pub mod commands;
 mod drag;
 pub mod engine;
 pub mod ipc;
+mod keep_awake;
 pub mod library;
 pub mod onnxruntime;
 pub mod open_files;
@@ -220,10 +223,17 @@ pub fn run() {
             }
         })
         .on_window_event(|window, event| {
-            if window.label() == MAIN_WINDOW
-                && let WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event
-            {
-                grant_drop(&window.state::<PickedPaths>(), paths);
+            if window.label() != MAIN_WINDOW {
+                return;
+            }
+            match event {
+                WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
+                    grant_drop(&window.state::<PickedPaths>(), paths);
+                }
+                WindowEvent::CloseRequested { api, .. } => {
+                    closing::on_close_requested(window, api);
+                }
+                _ => {}
             }
         })
         .on_webview_event(|webview, event| {

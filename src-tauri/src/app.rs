@@ -18,6 +18,7 @@ use crate::engine::{
     SplitRequest, discard_exported,
 };
 use crate::ipc::*;
+use crate::keep_awake::KeepAwake;
 use crate::library::{Library, stem_path};
 use crate::settings::SettingsStore;
 use crate::util::{
@@ -383,29 +384,79 @@ fn path_string(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
+/// Estimates how long a split still takes. Downloading and separating run at
+/// unrelated speeds, so each is measured on its own.
+struct TimeLeft {
+    /// Share of the progress bar taken by the download, 0 without one.
+    download_share: f64,
+    /// Seconds the split itself was planned to take.
+    planned_split: f64,
+    downloading: bool,
+    /// Where the current rate is measured from.
+    since: Instant,
+    from_fraction: f64,
+    estimate: Option<f64>,
+}
+
+impl TimeLeft {
+    fn new(now: Instant, download_share: f64, planned_split: f64) -> Self {
+        TimeLeft {
+            download_share,
+            planned_split,
+            downloading: false,
+            since: now,
+            from_fraction: 0.0,
+            estimate: None,
+        }
+    }
+
+    /// Takes the overall progress so far. Returns seconds, or `None` until
+    /// there is enough history.
+    fn update(&mut self, now: Instant, stage: SplitStage, fraction: f64) -> Option<f64> {
+        let downloading = stage == SplitStage::Downloading;
+        if self.downloading && !downloading {
+            self.since = now;
+            self.from_fraction = fraction;
+            self.estimate = None;
+        }
+        self.downloading = downloading;
+        // Progress within the part whose speed is being measured.
+        let (end, after) = if downloading {
+            (self.download_share, self.planned_split)
+        } else {
+            (1.0, 0.0)
+        };
+        let done = (fraction - self.from_fraction) / (end - self.from_fraction).max(1e-9);
+        let elapsed = now.saturating_duration_since(self.since).as_secs_f64();
+        if done >= 0.03 && elapsed >= 1.0 {
+            let raw = elapsed * (1.0 - done).max(0.0) / done + after;
+            self.estimate = Some(self.estimate.map_or(raw, |prev| prev * 0.7 + raw * 0.3));
+        }
+        self.estimate
+    }
+}
+
 /// Throttled, monotonic `split:progress` reporting with an ETA.
 struct Reporter<'a> {
     core: &'a AppCore,
     session_id: String,
-    started: Instant,
+    time_left: TimeLeft,
     last_emit: Option<Instant>,
     last_stage: Option<SplitStage>,
     fraction: f64,
-    eta: Option<f64>,
 }
 
 impl<'a> Reporter<'a> {
     const EVERY: Duration = Duration::from_millis(100);
 
-    fn new(core: &'a AppCore, session_id: &str) -> Self {
+    fn new(core: &'a AppCore, session_id: &str, download_share: f64, planned_split: f64) -> Self {
         Reporter {
             core,
             session_id: session_id.into(),
-            started: Instant::now(),
+            time_left: TimeLeft::new(Instant::now(), download_share, planned_split),
             last_emit: None,
             last_stage: None,
             fraction: 0.0,
-            eta: None,
         }
     }
 
@@ -429,11 +480,7 @@ impl<'a> Reporter<'a> {
         if !force && !stage_changed && self.last_emit.is_some_and(|t| now - t < Self::EVERY) {
             return;
         }
-        let elapsed = self.started.elapsed().as_secs_f64();
-        if self.fraction >= 0.03 && elapsed >= 1.0 {
-            let raw = elapsed * (1.0 - self.fraction) / self.fraction;
-            self.eta = Some(self.eta.map_or(raw, |prev| prev * 0.7 + raw * 0.3));
-        }
+        let time_left = self.time_left.update(now, stage, self.fraction);
         self.core
             .events
             .emit(AppEvent::SplitProgress(SplitProgress {
@@ -446,7 +493,7 @@ impl<'a> Reporter<'a> {
                 eta_sec: if self.fraction >= 1.0 {
                     Some(0.0)
                 } else {
-                    self.eta.map(|e| e.max(0.0).round())
+                    time_left.map(f64::round)
                 },
             }));
         self.last_emit = Some(now);
@@ -621,6 +668,12 @@ impl AppCore {
             engine.unload_models();
         }
         let _ = self.player.unload();
+    }
+
+    /// True while a split is queued or running, or an export is running:
+    /// work the user would lose by quitting.
+    pub fn has_active_work(&self) -> bool {
+        self.splits.is_busy() || self.active_exports.is_busy()
     }
 
     fn engine(&self) -> IpcResult<&dyn Engine> {
@@ -1259,6 +1312,7 @@ impl AppCore {
 
     fn run_split(&self, job: SplitJob, cancel: &CancelToken) {
         let id = job.session_id.clone();
+        let _awake = KeepAwake::start();
         let result = self.split_inner(&job, cancel);
         if let Ok(dir) = self.library.dir(&id) {
             let _ = fs::remove_dir_all(dir.join("stems.partial"));
@@ -1292,7 +1346,6 @@ impl AppCore {
             return Err(terms_required(&restricted));
         }
 
-        let mut rep = Reporter::new(self, id);
         let pre = u32::from(!missing.is_empty());
         let engine_steps = plan.step_count.max(1);
         let total_steps = pre + engine_steps + 1;
@@ -1304,6 +1357,7 @@ impl AppCore {
             (t / (t + plan.estimated_sec.max(1.0))).clamp(0.05, 0.8)
         };
         let write_start = 0.98;
+        let mut rep = Reporter::new(self, id, dl_share, plan.estimated_sec);
 
         // 1. Missing models.
         if !missing.is_empty() {
