@@ -153,6 +153,8 @@ pub(crate) struct PlannedStep {
 /// backwards. The ETA comes from the measured rate of the heavy
 /// ([`Stage::Separating`]) work so far, applied to the weight that remains;
 /// it is withheld until a few seconds and a few percent of history exist.
+/// Downloads come first and run at the speed of the network, which says
+/// nothing about the speed of the split, so there is no ETA during them.
 pub(crate) struct Tracker<'a> {
     sink: &'a dyn Progress,
     steps: Vec<PlannedStep>,
@@ -164,7 +166,8 @@ struct TrackerState {
     current: usize,
     done_before_current: f64,
     last_fraction: f64,
-    /// When the first weighted work was reported, and the fraction at that time.
+    /// When the first separation work was reported, and the fraction at that
+    /// time.
     rate_origin: Option<(Instant, f64)>,
 }
 
@@ -190,18 +193,26 @@ impl<'a> Tracker<'a> {
 
     /// Moves to step `index` (0-based) and reports its start.
     pub fn begin(&self, index: usize) -> Result<()> {
+        self.begin_at(index, Instant::now())
+    }
+
+    fn begin_at(&self, index: usize, now: Instant) -> Result<()> {
         {
             let mut st = self.lock();
             let index = index.min(self.steps.len().saturating_sub(1));
             st.current = index;
             st.done_before_current = self.steps[..index].iter().map(|s| s.weight.max(0.0)).sum();
         }
-        self.update(0.0)
+        self.update_at(0.0, now)
     }
 
     /// Reports progress `within` (0..=1) the current step. Also the
     /// cancellation point: returns the `cancelled` error if asked to stop.
     pub fn update(&self, within: f64) -> Result<()> {
+        self.update_at(within, Instant::now())
+    }
+
+    fn update_at(&self, within: f64, now: Instant) -> Result<()> {
         check_cancelled(self.sink)?;
         if self.steps.is_empty() {
             return Ok(());
@@ -214,8 +225,7 @@ impl<'a> Tracker<'a> {
                 .clamp(0.0, 1.0)
                 .max(st.last_fraction);
             st.last_fraction = fraction;
-            let now = Instant::now();
-            if st.rate_origin.is_none() && fraction > 0.0 {
+            if st.rate_origin.is_none() && step.stage == Stage::Separating && fraction > 0.0 {
                 st.rate_origin = Some((now, fraction));
             }
             let eta_sec = st.rate_origin.and_then(|(t0, f0)| {
@@ -310,6 +320,32 @@ mod tests {
         assert_eq!(seen[2].step_count, 3);
         assert_eq!(seen[2].label, "Separating drums");
         assert_eq!(seen[2].stage, Stage::Separating);
+    }
+
+    #[test]
+    fn time_left_does_not_count_the_download() {
+        let mut steps = plan();
+        steps[0].stage = Stage::Downloading;
+        let sink = Collect(Mutex::new(Vec::new()), CancelFlag::new());
+        let t = Tracker::new(&sink, steps);
+        let start = Instant::now();
+        let at = |sec: u64| start + std::time::Duration::from_secs(sec);
+        let last_eta = || sink.0.lock().unwrap().last().unwrap().eta_sec;
+        // A tenth of the work takes ten minutes to download.
+        t.begin_at(0, at(0)).unwrap();
+        for minute in 1..=10 {
+            t.update_at(minute as f64 / 10.0, at(minute * 60)).unwrap();
+            assert_eq!(last_eta(), None);
+        }
+        // The split then takes 80 s, and saving another 10 s.
+        t.begin_at(1, at(600)).unwrap();
+        assert_eq!(last_eta(), None, "no history of the split yet");
+        for sec in [10, 40, 70] {
+            t.update_at(sec as f64 / 80.0, at(600 + sec)).unwrap();
+            let left = (90 - sec) as f32;
+            let eta = last_eta().unwrap();
+            assert!((eta - left).abs() < 0.1 * left, "{eta} instead of {left}");
+        }
     }
 
     #[test]

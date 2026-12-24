@@ -208,6 +208,10 @@ pub struct SplitResult {
     pub model_ids: Vec<String>,
     /// Wall-clock seconds, downloads included.
     pub elapsed_sec: f64,
+    /// Why `contains` is empty for some stems even though tagging was asked
+    /// for; for logs. The stems themselves are not affected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tagging_failure: Option<String>,
 }
 
 /// GPU path of this machine; `AppInfo.gpu` in the UI contract.
@@ -1441,38 +1445,8 @@ impl Engine {
         // order) so no concurrent `split_to_disk` call can overwrite `output_dir`
         // while we read back the freshly written stems.
         tracker.begin(analyze_step)?;
-        let present_count = staged.iter().filter(|s| tag && s.stats.present).count();
-        let mut tagged_done = 0usize;
-        let mut results: Vec<StemResult> = Vec::with_capacity(staged.len());
-        for s in staged {
-            check_cancelled(progress)?;
-            let contains = if tag && s.stats.present {
-                let mapped = MappedWav::open(&s.path)?;
-                mapped.advise_sequential();
-                let dets = self.detect_in_mapped_stem(
-                    &mapped,
-                    s.id,
-                    options.mode,
-                    &s.active_mask,
-                    progress,
-                )?;
-                drop(mapped);
-                tagged_done += 1;
-                if present_count > 0 {
-                    tracker.update(tagged_done as f64 / present_count as f64)?;
-                }
-                dets
-            } else {
-                Vec::new()
-            };
-            results.push(StemResult {
-                id: s.id,
-                path: s.path,
-                stats: s.stats,
-                contains,
-                peaks_960: Some(s.peaks_960),
-            });
-        }
+        let (mut results, tagging_failure) =
+            self.tag_stems(staged, options.mode, tag, &tracker, progress)?;
         drop(slot);
 
         tracker.begin(analyze_step + 1)?;
@@ -1483,7 +1457,63 @@ impl Engine {
             stems: results,
             model_ids,
             elapsed_sec: started.elapsed().as_secs_f64(),
+            tagging_failure,
         })
+    }
+
+    /// Names the instruments in each finished stem that has something in it
+    /// (if `tag`). The names are an extra on top of stems that are already
+    /// on disk, so when the tagger fails, that stem and the rest go without
+    /// and the reason is returned alongside. Only a cancel is an error.
+    fn tag_stems(
+        &self,
+        staged: Vec<StagedStem>,
+        mode: SplitMode,
+        tag: bool,
+        tracker: &Tracker<'_>,
+        progress: &dyn Progress,
+    ) -> Result<(Vec<StemResult>, Option<String>)> {
+        let present_count = staged.iter().filter(|s| tag && s.stats.present).count();
+        let mut tagged_done = 0usize;
+        let mut failure: Option<String> = None;
+        let mut results: Vec<StemResult> = Vec::with_capacity(staged.len());
+        for s in staged {
+            check_cancelled(progress)?;
+            let mut contains = Vec::new();
+            if tag && s.stats.present && failure.is_none() {
+                match self.detect_in_stem_file(&s, mode, progress) {
+                    Ok(detections) => contains = detections,
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Err(e) => {
+                        failure = Some(match e.detail() {
+                            Some(detail) => format!("{e} ({detail})"),
+                            None => e.to_string(),
+                        });
+                    }
+                }
+                tagged_done += 1;
+                tracker.update(tagged_done as f64 / present_count as f64)?;
+            }
+            results.push(StemResult {
+                id: s.id,
+                path: s.path,
+                stats: s.stats,
+                contains,
+                peaks_960: Some(s.peaks_960),
+            });
+        }
+        Ok((results, failure))
+    }
+
+    fn detect_in_stem_file(
+        &self,
+        stem: &StagedStem,
+        mode: SplitMode,
+        progress: &dyn Progress,
+    ) -> Result<Vec<Detection>> {
+        let mapped = MappedWav::open(&stem.path)?;
+        mapped.advise_sequential();
+        self.detect_in_mapped_stem(&mapped, stem.id, mode, &stem.active_mask, progress)
     }
 
     /// Measures one stem (see [`analyze_stem`]); `mix` sharpens the
@@ -2168,6 +2198,63 @@ mod tests {
         // Once idle, remove_model deletes the file cleanly.
         e.remove_model(PREVIEW_MODEL).unwrap();
         assert!(!file_path.exists());
+    }
+
+    #[test]
+    fn a_broken_tagger_does_not_lose_the_finished_stems() {
+        let dir = TempDir::new("engine-tagger");
+        let e = engine(&dir);
+        // The right size, but not the right contents.
+        let entry = e.models().manifest().get(TAGGER_MODEL).unwrap().clone();
+        let tagger = std::fs::File::create(e.models().dir().join(&entry.file.name)).unwrap();
+        tagger.set_len(entry.file.size_bytes).unwrap();
+        assert!(e.models().is_installed(TAGGER_MODEL));
+
+        let tone: Vec<f32> = (0..88_200).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        let audio = Stereo::from_channels(tone.clone(), tone);
+        let staged = || -> Vec<StagedStem> {
+            [StemId::Vocals, StemId::Instrumental]
+                .into_iter()
+                .map(|id| {
+                    let path = dir.path().join(format!("{}.wav", id.as_str()));
+                    crate::wav::write_wav_f32(&path, &audio, SAMPLE_RATE).unwrap();
+                    StagedStem {
+                        id,
+                        path,
+                        stats: analyze_stereo(&audio, None, SAMPLE_RATE),
+                        active_mask: Vec::new(),
+                        peaks_960: Vec::new(),
+                    }
+                })
+                .collect()
+        };
+        let steps = vec![PlannedStep {
+            stage: Stage::Analyzing,
+            label: "Checking the stems".into(),
+            weight: 1.0,
+        }];
+        let progress = crate::progress::NoProgress;
+        let tracker = Tracker::new(&progress, steps.clone());
+        let (stems, failure) = e
+            .tag_stems(staged(), SplitMode::Vocals, true, &tracker, &progress)
+            .unwrap();
+        assert_eq!(stems.len(), 2);
+        assert!(
+            stems
+                .iter()
+                .all(|s| s.stats.present && s.contains.is_empty())
+        );
+        assert!(stems.iter().all(|s| s.path.exists()));
+        assert!(failure.unwrap().contains("damaged"));
+
+        // A cancel is still a cancel.
+        let cancelled = crate::progress::CancelFlag::new();
+        let tracker = Tracker::new(&progress, steps);
+        cancelled.cancel();
+        let err = e
+            .tag_stems(staged(), SplitMode::Vocals, true, &tracker, &cancelled)
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Cancelled);
     }
 
     #[test]

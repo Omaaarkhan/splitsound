@@ -301,6 +301,9 @@ fn cmd_separate(args: &Args) -> Result<(), String> {
         })?;
     console.finish();
     let split_sec = t1.elapsed().as_secs_f64();
+    if let Some(why) = &result.tagging_failure {
+        eprintln!("the instruments in the stems could not be named: {why}");
+    }
 
     let mut files = Vec::new();
     for stem in &result.stems {
