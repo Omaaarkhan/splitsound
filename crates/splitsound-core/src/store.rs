@@ -26,7 +26,7 @@
 //! installing or removing it.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -232,6 +232,18 @@ fn damaged(entry: &ModelEntry, detail: impl std::fmt::Display) -> Error {
         ),
     )
     .with_detail(detail)
+}
+
+/// Deletes an installed file that has the right size but the wrong contents.
+/// Left in place it would keep passing for installed and could never be
+/// repaired. `read` is what was opened; a file that has been replaced since
+/// is left alone.
+fn discard_damaged(path: &Path, read: &Metadata) {
+    let same = std::fs::metadata(path)
+        .is_ok_and(|now| now.len() == read.len() && now.modified().ok() == read.modified().ok());
+    if same {
+        let _ = remove_file_retry(path);
+    }
 }
 
 impl ModelStore {
@@ -525,6 +537,7 @@ impl ModelStore {
     }
 
     /// Fully re-checks an installed model's files against the manifest.
+    /// Like [`ModelStore::load`], deletes a file whose contents are wrong.
     ///
     /// # Errors
     /// `model_missing` if a file is absent or does not match.
@@ -538,6 +551,9 @@ impl ModelStore {
     /// For a model with external weights the graph is also checked to
     /// reference exactly its own weights file and nothing else; for a
     /// self-contained model, to reference no external file at all.
+    ///
+    /// A file whose contents are wrong is deleted, so the model counts as
+    /// missing from then on and can simply be downloaded again.
     pub fn load(&self, id: &str) -> Result<VerifiedModel> {
         type VerifiedLocationsCache = OnceLock<Mutex<HashSet<(String, String, Option<String>)>>>;
         static VERIFIED_LOCATIONS: VerifiedLocationsCache = OnceLock::new();
@@ -632,6 +648,8 @@ impl ModelStore {
             }
         }
         if hex(&hasher.finalize()) != file.sha256 {
+            drop(f);
+            discard_damaged(&path, &meta);
             return Err(damaged(entry, format!("{}: SHA-256 mismatch", file.name)));
         }
         Ok(data)
@@ -1179,7 +1197,11 @@ mod tests {
         let e = s.store.load("m").unwrap_err();
         assert_eq!(e.code(), ErrorCode::ModelMissing);
         assert!(e.message().contains("damaged"));
+        // The bad file is gone, so trying again repairs it.
+        assert!(!s.store.is_installed("m"));
         assert!(s.store.verify("m").is_err());
+        s.store.install("m", false, &NoObserver).unwrap();
+        s.store.verify("m").unwrap();
         // A different size is not even "installed".
         std::fs::write(&path, &bytes[..20]).unwrap();
         assert!(!s.store.is_installed("m"));
