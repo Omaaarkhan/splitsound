@@ -26,6 +26,7 @@ import {
   encodePeaks,
   isDecodedPeaks,
   nextCutFraction,
+  subscribePixelRatio,
 } from "../src/utils/waveform";
 import { AUDIO_EXTENSIONS, clippedStemNames, sortStemsForDisplay } from "../src/utils/stems";
 import { COPY, formatBackendMessage, formatIpcError } from "../src/utils/errors";
@@ -209,6 +210,38 @@ describe("export and waveform rules", () => {
     expect(glided).toBeGreaterThan(0.2);
     expect(glided).toBeLessThan(0.6);
     expect(nextCutFraction(0.5999, 0.6, true)).toBe(0.6);
+  });
+
+  it("notices every change of the pixel ratio until it is told to stop", () => {
+    const queries: { media: string; listeners: Set<() => void> }[] = [];
+    const fakeWindow = {
+      devicePixelRatio: 1,
+      matchMedia: (media: string) => {
+        const listeners = new Set<() => void>();
+        queries.push({ media, listeners });
+        return {
+          addEventListener: (_type: string, listener: () => void) => listeners.add(listener),
+          removeEventListener: (_type: string, listener: () => void) => listeners.delete(listener),
+        };
+      },
+    };
+    vi.stubGlobal("window", fakeWindow);
+    const moveToScreen = (ratio: number) => {
+      fakeWindow.devicePixelRatio = ratio;
+      for (const listener of [...queries[queries.length - 1].listeners]) listener();
+    };
+
+    let changes = 0;
+    const unsubscribe = subscribePixelRatio(() => changes++);
+    moveToScreen(2);
+    moveToScreen(1.5);
+    expect(changes).toBe(2);
+    expect(queries[queries.length - 1].media).toBe("(resolution: 1.5dppx)");
+
+    unsubscribe();
+    moveToScreen(1);
+    expect(changes).toBe(2);
+    vi.unstubAllGlobals();
   });
 });
 
