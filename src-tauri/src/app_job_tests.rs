@@ -87,8 +87,8 @@ impl Engine for HookedEngine {
     fn remove_model(&self, id: &str) -> EngineResult<()> {
         self.mock.remove_model(id)
     }
-    fn import_model_files(&self, p: &[PathBuf]) -> EngineResult<Vec<String>> {
-        self.mock.import_model_files(p)
+    fn import_model_file(&self, p: &Path, a: bool) -> EngineResult<Option<String>> {
+        self.mock.import_model_file(p, a)
     }
     fn hardware(&self) -> HardwareInfo {
         self.mock.hardware()
@@ -693,4 +693,49 @@ fn the_default_export_folder_is_in_the_first_parent_that_exists() {
     );
     assert_eq!(default_export_dir([missing]), None);
     assert_eq!(default_export_dir([]), None);
+}
+
+#[test]
+fn importing_models_installs_what_it_can_and_asks_for_consent() {
+    let f = Fixture::new(Hooks::default());
+    let model = |name: &str| {
+        let path = f.root.join(name);
+        fs::write(&path, b"weights").unwrap();
+        path_string(&path)
+    };
+    let missing = path_string(&f.root.join("missing.onnx"));
+    let paths = [
+        missing.clone(),
+        model("htdemucs_6s.onnx"),
+        model("scnet_small.onnx"),
+        model("something else.onnx"),
+    ];
+    let installed = |id: &str| {
+        let models = f.core.list_models().unwrap();
+        models.iter().any(|m| m.id == id && m.installed)
+    };
+    f.sink.take();
+    let error = f.core.import_model_files(&paths, false).unwrap_err();
+    assert_eq!(error.code, ErrorCode::TermsRequired);
+    assert!(installed("scnet_small"));
+    assert!(!installed("htdemucs_6s"));
+    let events = f.sink.take();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AppEvent::ModelsChanged(_)))
+    );
+
+    assert_eq!(
+        f.core.import_model_files(&paths[1..], true).unwrap(),
+        vec!["htdemucs_6s", "scnet_small"]
+    );
+    assert!(installed("htdemucs_6s"));
+    assert_eq!(
+        f.core
+            .import_model_files(&[missing], true)
+            .unwrap_err()
+            .code,
+        ErrorCode::FileNotFound
+    );
 }

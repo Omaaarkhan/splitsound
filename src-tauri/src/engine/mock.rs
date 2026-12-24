@@ -837,35 +837,32 @@ impl Engine for MockEngine {
         Ok(())
     }
 
-    fn import_model_files(&self, paths: &[PathBuf]) -> EngineResult<Vec<String>> {
+    fn import_model_file(
+        &self,
+        path: &Path,
+        accept_restricted: bool,
+    ) -> EngineResult<Option<String>> {
         // The mock can't check digests; it recognises `<model id>.onnx` or
         // `<model id>.onnx.zst` by name only. The real engine accepts files
         // only if their SHA-256 matches the pinned manifest.
-        let mut found = Vec::new();
-        for p in paths {
-            let name = p
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let id = name.trim_end_matches(".zst").trim_end_matches(".onnx");
-            if let Some(m) = CATALOG.iter().find(|m| m.id == id)
-                && !found.contains(&m.id.to_string())
-            {
-                if m.restricted {
-                    return Err(EngineError::new(
-                        ErrorCode::TermsRequired,
-                        format!("{} needs your agreement to its terms.", m.name),
-                    ));
-                }
-                found.push(m.id.to_string());
-            }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let id = name.trim_end_matches(".zst").trim_end_matches(".onnx");
+        let Some(m) = CATALOG.iter().find(|m| m.id == id) else {
+            return Ok(None);
+        };
+        if m.restricted && !accept_restricted {
+            return Err(EngineError::new(
+                ErrorCode::TermsRequired,
+                format!("{} needs your agreement to its terms.", m.name),
+            ));
         }
-        if !found.is_empty() {
-            let mut set = lock(&self.installed);
-            set.extend(found.iter().cloned());
-            self.save_installed(&set);
-        }
-        Ok(found)
+        let mut set = lock(&self.installed);
+        set.insert(m.id.into());
+        self.save_installed(&set);
+        Ok(Some(m.id.into()))
     }
 
     fn hardware(&self) -> HardwareInfo {

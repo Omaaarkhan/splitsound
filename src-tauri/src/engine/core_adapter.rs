@@ -603,17 +603,12 @@ impl Engine for CoreEngine {
         Ok(())
     }
 
-    fn import_model_files(&self, paths: &[PathBuf]) -> EngineResult<Vec<String>> {
-        let mut imported = Vec::new();
-        for path in paths {
-            // The frozen import command has no consent argument.
-            if let Some(id) = self.engine.models().import_file(path, false)?
-                && !imported.contains(&id)
-            {
-                imported.push(id);
-            }
-        }
-        Ok(imported)
+    fn import_model_file(
+        &self,
+        path: &Path,
+        accept_restricted: bool,
+    ) -> EngineResult<Option<String>> {
+        Ok(self.engine.models().import_file(path, accept_restricted)?)
     }
 
     fn configure_threads(&self, threads: u32) {

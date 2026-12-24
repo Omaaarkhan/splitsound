@@ -289,9 +289,15 @@ pub trait Engine: Send + Sync + 'static {
 
     fn remove_model(&self, id: &str) -> EngineResult<()>;
 
-    /// Installs model files the user downloaded by hand, accepting only
-    /// files that match a pinned digest. Returns the ids recognised.
-    fn import_model_files(&self, paths: &[PathBuf]) -> EngineResult<Vec<String>>;
+    /// Installs a model file the user downloaded by hand, accepting only a
+    /// file that matches a pinned digest. Returns the id of its model, or
+    /// `None` if the file isn't recognised. `terms_required` if the model is
+    /// restricted and `accept_restricted` is false.
+    fn import_model_file(
+        &self,
+        path: &Path,
+        accept_restricted: bool,
+    ) -> EngineResult<Option<String>>;
 
     fn configure_threads(&self, _threads: u32) {}
 

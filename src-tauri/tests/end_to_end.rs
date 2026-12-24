@@ -524,8 +524,8 @@ impl Engine for Panicky {
     fn remove_model(&self, id: &str) -> EngineResult<()> {
         self.0.remove_model(id)
     }
-    fn import_model_files(&self, p: &[PathBuf]) -> EngineResult<Vec<String>> {
-        self.0.import_model_files(p)
+    fn import_model_file(&self, p: &Path, a: bool) -> EngineResult<Option<String>> {
+        self.0.import_model_file(p, a)
     }
     fn hardware(&self) -> HardwareInfo {
         self.0.hardware()
@@ -758,8 +758,8 @@ impl Engine for TrackingEngine {
     fn remove_model(&self, id: &str) -> EngineResult<()> {
         self.inner.remove_model(id)
     }
-    fn import_model_files(&self, p: &[PathBuf]) -> EngineResult<Vec<String>> {
-        self.inner.import_model_files(p)
+    fn import_model_file(&self, p: &Path, a: bool) -> EngineResult<Option<String>> {
+        self.inner.import_model_file(p, a)
     }
     fn hardware(&self) -> HardwareInfo {
         self.inner.hardware()
@@ -938,8 +938,8 @@ fn delete_and_resplit_wait_for_in_flight_readers_and_release_mappings() {
         fn remove_model(&self, id: &str) -> EngineResult<()> {
             self.inner.remove_model(id)
         }
-        fn import_model_files(&self, p: &[PathBuf]) -> EngineResult<Vec<String>> {
-            self.inner.import_model_files(p)
+        fn import_model_file(&self, p: &Path, a: bool) -> EngineResult<Option<String>> {
+            self.inner.import_model_file(p, a)
         }
         fn hardware(&self) -> HardwareInfo {
             self.inner.hardware()
@@ -1056,7 +1056,7 @@ fn delete_and_resplit_wait_for_in_flight_readers_and_release_mappings() {
     // Directory inputs to import_model_files also report UnsupportedFormat.
     assert_eq!(
         f.core
-            .import_model_files(&[f.root.to_string_lossy().into_owned()])
+            .import_model_files(&[f.root.to_string_lossy().into_owned()], false)
             .unwrap_err()
             .code,
         ErrorCode::UnsupportedFormat

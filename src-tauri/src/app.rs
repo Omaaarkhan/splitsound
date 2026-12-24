@@ -2095,18 +2095,43 @@ impl AppCore {
         Ok(())
     }
 
-    pub fn import_model_files(&self, paths: &[String]) -> IpcResult<Vec<String>> {
+    /// Installs every file it can before reporting that one failed.
+    pub fn import_model_files(
+        &self,
+        paths: &[String],
+        accept_restricted: bool,
+    ) -> IpcResult<Vec<String>> {
         let engine = self.engine()?;
-        let files = paths
-            .iter()
-            .map(|p| validate_input_file(p, MAX_MODEL_FILE_BYTES))
-            .collect::<IpcResult<Vec<_>>>()?;
-        let ids = engine.import_model_files(&files)?;
+        let mut ids: Vec<String> = Vec::new();
+        let mut failure: Option<IpcError> = None;
+        for path in paths {
+            let imported = validate_input_file(path, MAX_MODEL_FILE_BYTES)
+                .and_then(|file| Ok(engine.import_model_file(&file, accept_restricted)?));
+            match imported {
+                Ok(Some(id)) => {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    log::warn!("couldn't import a model file: {e}");
+                    // Missing consent comes first, because the user can give
+                    // it; importing again then brings up any other error.
+                    if failure.is_none() || e.code == ErrorCode::TermsRequired {
+                        failure = Some(e);
+                    }
+                }
+            }
+        }
         if !ids.is_empty() {
             self.models_changed();
             self.rescan_unavailable();
         }
-        Ok(ids)
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(ids),
+        }
     }
 
     /* -------------------------------------------------------------- */

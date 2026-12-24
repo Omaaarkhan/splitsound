@@ -268,6 +268,7 @@ pub(crate) async fn import_model_files(
     core: Core<'_>,
     picked: State<'_, PickedPaths>,
     paths: Vec<String>,
+    accept_restricted: Option<bool>,
 ) -> IpcResult<Vec<String>> {
     let paths = paths
         .iter()
@@ -277,7 +278,10 @@ pub(crate) async fn import_model_files(
                 .map(|p| p.to_string_lossy().into_owned())
         })
         .collect::<IpcResult<Vec<_>>>()?;
-    blocking(&core, move |c| c.import_model_files(&paths)).await
+    blocking(&core, move |c| {
+        c.import_model_files(&paths, accept_restricted.unwrap_or(false))
+    })
+    .await
 }
 
 /* Settings and system */
