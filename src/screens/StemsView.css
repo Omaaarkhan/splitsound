@@ -17,13 +17,50 @@
 .stems-strip__head {
   display: flex;
   align-items: center;
-  padding: 0 var(--space-6);
-  color: var(--ink-3);
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding: 0 var(--space-5) 0 var(--space-6);
+  color: var(--ink-2);
   font-size: var(--text-sm);
   border-bottom: 1px solid var(--rule);
+}
+
+.stems-strip__summary {
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* As tall as the S and M keys, so that it fits next to the ruler. */
+.stems-strip__again {
+  height: 22px;
+  padding: 0 var(--space-4);
+  flex-shrink: 0;
+  border: 0;
+  border-radius: var(--radius-key);
+  background: var(--plate-hi);
+  color: var(--ink);
+  font-weight: 500;
+  line-height: 1;
+  box-shadow: var(--edge-raised);
+  transition:
+    background var(--dur-press) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
+}
+
+.stems-strip__again:hover {
+  background: var(--plate-top);
+}
+
+.stems-strip__again:active {
+  background: var(--plate-lo);
+  box-shadow: inset 0 1px 0 var(--well-deep);
+  transform: translateY(1px);
+}
+
+.stems-strip__again:focus-visible {
+  box-shadow: var(--edge-raised), var(--focus-ring);
 }
 
 .ch {

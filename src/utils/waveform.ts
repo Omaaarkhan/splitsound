@@ -258,3 +258,36 @@ export function resolveCssColor(varName: string, fallback = "#f3f0e6"): string {
   const value = getComputedStyle(document.documentElement).getPropertyValue(varName).trim();
   return value || fallback;
 }
+
+/**
+ * Where to draw the splitting cut in the next frame. It glides towards the reported
+ * progress, or goes straight there when nothing should move on its own.
+ */
+export function nextCutFraction(current: number, target: number, animate: boolean): number {
+  const diff = target - current;
+  if (!animate || Math.abs(diff) < 0.0005) return target;
+  return current + diff * 0.12;
+}
+
+/**
+ * Calls `onChange` when the device pixel ratio changes. Moving the window to another
+ * screen can change it without resizing anything, so a ResizeObserver doesn't notice.
+ */
+export function subscribePixelRatio(onChange: () => void): () => void {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return () => {};
+  }
+  let query: MediaQueryList;
+  // A query only matches the ratio it was made for, so each change needs a new one.
+  const watch = () => {
+    query = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+    query.addEventListener("change", handleChange);
+  };
+  const handleChange = () => {
+    query.removeEventListener("change", handleChange);
+    watch();
+    onChange();
+  };
+  watch();
+  return () => query.removeEventListener("change", handleChange);
+}

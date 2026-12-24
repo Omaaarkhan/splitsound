@@ -38,16 +38,20 @@ export const EXPORT_FORMATS: readonly { value: ExportFormat; label: string; ext:
   { value: "mp3", label: "MP3", ext: "mp3" },
 ];
 
+/** Every extension the app is registered to open in `tauri.conf.json`. */
 export const AUDIO_EXTENSIONS = [
   "mp3",
   "wav",
+  "wave",
   "flac",
   "opus",
   "ogg",
+  "oga",
   "m4a",
   "aac",
   "aiff",
   "aif",
+  "aifc",
 ] as const;
 
 export function stemName(id: StemId): string {
@@ -69,6 +73,25 @@ export function sortStemsForDisplay<T extends { id: StemId; present: boolean }>(
     if (a.present !== b.present) return a.present ? -1 : 1;
     return rank(a.id) - rank(b.id);
   });
+}
+
+/**
+ * Names of the chosen stems with peaks above full scale. Only 32-bit float keeps
+ * such peaks: every other format cuts them off.
+ */
+export function clippedStemNames(
+  stems: readonly { id: StemId; peakDb: number }[],
+  selected: ReadonlySet<StemId>,
+  format: ExportFormat,
+): string[] {
+  if (format === "wav32f") return [];
+  const names: string[] = [];
+  for (const stem of stems) {
+    if (selected.has(stem.id) && stem.peakDb > 0) {
+      names.push(stemName(stem.id));
+    }
+  }
+  return names;
 }
 
 export function stemColorVar(id: SourceId): string {

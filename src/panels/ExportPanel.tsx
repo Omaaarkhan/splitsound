@@ -1,12 +1,12 @@
 import { useMemo, useState } from "react";
 import type { ExportFormat, Session, StemId } from "../ipc/contract";
-import { invoke } from "../ipc/client";
 import { pickDirectory } from "../ipc/platform";
 import { useStore } from "../stores/createStore";
-import { settingsStore, updateSettings } from "../stores/settingsStore";
-import { showNotice } from "../stores/uiStore";
-import { formatIpcError } from "../utils/errors";
-import { EXPORT_FORMATS, sortStemsForDisplay } from "../utils/stems";
+import { cancelExport, exportStore, startExport } from "../stores/exportStore";
+import { settingsStore } from "../stores/settingsStore";
+import { reportErrors } from "../stores/uiStore";
+import { countFiles, joinNames } from "../utils/format";
+import { clippedStemNames, EXPORT_FORMATS, sortStemsForDisplay } from "../utils/stems";
 import { Checkbox } from "../components/primitives/Checkbox";
 import { DialogPanel } from "../components/primitives/DialogPanel";
 import { SelectMenu } from "../components/primitives/SelectMenu";
@@ -20,7 +20,8 @@ interface ExportPanelProps {
 }
 
 export function ExportPanel({ session, onClose }: ExportPanelProps) {
-  const { settings } = useStore(settingsStore);
+  const { settings, appInfo } = useStore(settingsStore);
+  const { running } = useStore(exportStore);
   const orderedStems = useMemo(() => sortStemsForDisplay(session.stems), [session.stems]);
 
   const [selected, setSelected] = useState<Set<StemId>>(
@@ -28,11 +29,14 @@ export function ExportPanel({ session, onClose }: ExportPanelProps) {
   );
   const [format, setFormat] = useState<ExportFormat>(settings.exportFormat);
   const [includeMixdown, setIncludeMixdown] = useState(false);
-  const [destinationDir, setDestinationDir] = useState<string>(
-    settings.exportDir ?? "/Users/demo/Music/SplitSound",
-  );
-  const [exporting, setExporting] = useState(false);
+  const [chosenDir, setChosenDir] = useState<string | null>(null);
 
+  // Null when the computer has no music folder and none was chosen before.
+  const destinationDir = chosenDir ?? settings.exportDir ?? appInfo.defaultExportDir;
+  const exporting = running?.sessionId === session.id;
+  const cancelling = exporting && running.cancelling;
+  const otherSongExporting = running !== null && !exporting;
+  const clippedNames = clippedStemNames(orderedStems, selected, format);
   const fileCount = selected.size + (includeMixdown ? 1 : 0);
 
   const toggleStem = (id: StemId, checked: boolean) => {
@@ -47,55 +51,50 @@ export function ExportPanel({ session, onClose }: ExportPanelProps) {
   const handleChangeDir = async () => {
     const picked = await pickDirectory(destinationDir);
     if (picked) {
-      setDestinationDir(picked);
+      setChosenDir(picked);
     }
   };
 
-  const handleExport = async () => {
-    if (fileCount === 0 || exporting) return;
-    setExporting(true);
-    try {
-      const stemIds = orderedStems.filter((s) => selected.has(s.id)).map((s) => s.id);
-      const result = await invoke("export_stems", {
-        sessionId: session.id,
-        options: {
-          stemIds,
-          format,
-          destinationDir,
-          includeMixdown,
-        },
-      });
-      await updateSettings({ exportFormat: format, exportDir: destinationDir });
+  const handleExport = () => {
+    if (fileCount === 0 || destinationDir === null) return;
+    const stemIds = orderedStems.filter((s) => selected.has(s.id)).map((s) => s.id);
+    void startExport(session.id, { stemIds, format, destinationDir, includeMixdown });
+  };
+
+  const handleCancel = () => {
+    if (exporting) {
+      void cancelExport();
+    } else {
       onClose();
-      const n = result.files.length;
-      showNotice(`Exported ${n} ${n === 1 ? "file" : "files"}`, {
-        actionLabel: "Show in folder",
-        onAction: () => {
-          void invoke("reveal_path", { path: result.destinationDir });
-        },
-      });
-    } catch (err) {
-      setExporting(false);
-      showNotice(formatIpcError(err), { tone: "error" });
     }
   };
+
+  let exportLabel = "Export stems";
+  if (exporting) exportLabel = "Exporting";
+  else if (fileCount > 0) exportLabel = `Export ${countFiles(fileCount)}`;
 
   return (
     <DialogPanel
       title="Export stems"
-      onClose={onClose}
+      onClose={handleCancel}
+      closeOnBackdrop={!exporting}
       footer={
         <>
-          <button type="button" className="console-key" onClick={onClose}>
-            Cancel
+          <button
+            type="button"
+            className="console-key"
+            disabled={cancelling}
+            onClick={handleCancel}
+          >
+            {cancelling ? "Cancelling" : "Cancel"}
           </button>
           <button
             type="button"
             className="primary-btn"
-            disabled={fileCount === 0 || exporting}
-            onClick={() => void handleExport()}
+            disabled={fileCount === 0 || destinationDir === null || running !== null}
+            onClick={handleExport}
           >
-            {exporting ? "Exporting" : `Export ${fileCount} ${fileCount === 1 ? "file" : "files"}`}
+            {exportLabel}
           </button>
         </>
       }
@@ -138,16 +137,24 @@ export function ExportPanel({ session, onClose }: ExportPanelProps) {
           />
         </div>
 
+        {clippedNames.length > 0 ? (
+          <p className="export-note">
+            Some peaks in {joinNames(clippedNames)} are louder than this format can hold and will be
+            clipped. WAV 32-bit float keeps them.
+          </p>
+        ) : null}
+
         <Checkbox
           checked={includeMixdown}
           onChange={setIncludeMixdown}
           tooltip={tip("Custom mixdown", {
-            detail:
-              "Saves one extra combined file using your current solo, mute, and volume faders.",
+            detail: "Saves one combined file using your current solo, mute, and volume faders.",
             placement: "top",
           })}
         >
-          Also export one file with these stems mixed at the current levels
+          {selected.size > 0
+            ? "Also export one file with these stems mixed at the current levels"
+            : "Export one file with all stems mixed at the current levels"}
         </Checkbox>
 
         <div className="export-group">
@@ -155,15 +162,27 @@ export function ExportPanel({ session, onClose }: ExportPanelProps) {
           <div className="export-folder">
             <div
               className="export-folder__path"
-              {...tip("Export folder", { detail: destinationDir, placement: "top" })}
+              {...(destinationDir === null
+                ? {}
+                : tip("Export folder", { detail: destinationDir, placement: "top" }))}
             >
-              {destinationDir}
+              {destinationDir ?? "No folder chosen"}
             </div>
-            <button type="button" className="console-key" onClick={() => void handleChangeDir()}>
-              Change
+            <button
+              type="button"
+              className="console-key"
+              onClick={() => reportErrors(handleChangeDir())}
+            >
+              {destinationDir === null ? "Choose a folder" : "Change"}
             </button>
           </div>
         </div>
+
+        {otherSongExporting ? (
+          <p className="export-note" role="status">
+            Another song is still being exported. You can export this one after that.
+          </p>
+        ) : null}
       </div>
     </DialogPanel>
   );

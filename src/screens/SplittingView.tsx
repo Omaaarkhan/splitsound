@@ -2,8 +2,14 @@ import { memo, useEffect, useMemo, useRef } from "react";
 import type { Session } from "../ipc/contract";
 import { STEMS_BY_MODE } from "../ipc/contract";
 import { useShallowStore } from "../stores/createStore";
-import { playbackStore, seekPlayback, setLoopRegion } from "../stores/playbackStore";
+import {
+  clearLoopRegion,
+  playbackStore,
+  seekPlayback,
+  setLoopRegion,
+} from "../stores/playbackStore";
 import { sessionStore } from "../stores/sessionStore";
+import { reportErrors } from "../stores/uiStore";
 import { formatEta } from "../utils/format";
 import {
   LoopWash,
@@ -20,20 +26,25 @@ interface SplittingViewProps {
 }
 
 function handleSeekPlayback(pos: number): void {
-  void seekPlayback(pos);
+  reportErrors(seekPlayback(pos));
 }
 
 function handleChangeLoop(loop: { startSec: number; endSec: number } | null): void {
-  void setLoopRegion(loop);
+  reportErrors(setLoopRegion(loop));
+}
+
+function handleClearLoop(): void {
+  reportErrors(clearLoopRegion());
 }
 
 export const SplittingView = memo(function SplittingView({
   session,
   onCancel,
 }: SplittingViewProps) {
-  const { peaks, splitProgress } = useShallowStore(sessionStore, (s) => ({
+  const { peaks, splitProgress, cancelling } = useShallowStore(sessionStore, (s) => ({
     peaks: s.peaks,
     splitProgress: s.splitProgress,
+    cancelling: s.cancellingSplit,
   }));
   const { playbackDurationSec, loop } = useShallowStore(playbackStore, (s) => ({
     playbackDurationSec: s.playback.durationSec,
@@ -98,8 +109,8 @@ export const SplittingView = memo(function SplittingView({
               : formatEta(splitProgress?.etaSec ?? null)}
           </p>
           <div className="splitting-strip__actions">
-            <button type="button" className="console-key" onClick={onCancel}>
-              Cancel
+            <button type="button" className="console-key" disabled={cancelling} onClick={onCancel}>
+              {cancelling ? "Cancelling" : "Cancel"}
             </button>
           </div>
         </div>
@@ -115,6 +126,7 @@ export const SplittingView = memo(function SplittingView({
           loop={loop}
           onSeek={handleSeekPlayback}
           onChangeLoop={handleChangeLoop}
+          onClearLoop={handleClearLoop}
         />
         <LoopWash loop={loop} durationSec={durationSec} />
         <div className="lane">

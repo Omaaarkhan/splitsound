@@ -12,6 +12,7 @@ import { invoke } from "../ipc/client";
 import { decodeSessionPeaksBinary, type DecodedPeaks } from "../utils/waveform";
 import { createStore } from "./createStore";
 import { libraryStore } from "./libraryStore";
+import { isSplitRunning, trackSplit, type SplitOutcome } from "./splitOutcome";
 
 export const DEFAULT_PEAK_BUCKETS = 960;
 const MAX_PEAKS_CACHE_ENTRIES = 12;
@@ -23,6 +24,10 @@ export interface SessionState {
   modeTouchedByUser: boolean;
   estimate: SplitEstimate | null;
   splitProgress: SplitProgress | null;
+  /** A finished song is showing the split choices again instead of its stems. */
+  choosingSplit: boolean;
+  /** The running split was asked to stop and has not stopped yet. */
+  cancellingSplit: boolean;
   /** Non-null briefly right after a split transitions splitting -> ready to drive the reveal animation. */
   revealToken: number;
   revealing: boolean;
@@ -36,6 +41,8 @@ const initialSessionState = (): SessionState => ({
   modeTouchedByUser: false,
   estimate: null,
   splitProgress: null,
+  choosingSplit: false,
+  cancellingSplit: false,
   revealToken: 0,
   revealing: false,
   loading: false,
@@ -54,6 +61,11 @@ const pendingMixRequests = new Map<string, Promise<void>>();
 let revealTimer: ReturnType<typeof setTimeout> | null = null;
 let openRequestSeq = 0;
 let estimateRequestSeq = 0;
+
+/** Changes whenever the user opens or leaves a song, so slow work can tell it was left behind. */
+export function navigationToken(): number {
+  return openRequestSeq;
+}
 
 function clearRevealTimer(): void {
   if (revealTimer !== null) {
@@ -103,12 +115,12 @@ function putCachePeaks(
 ): Partial<Record<SourceId, DecodedPeaks>> {
   const existing = peaksCache.get(sessionId);
   peaksCache.delete(sessionId);
-  const basePeaks =
-    existing && existing.version === version
-      ? existing.peaks
-      : existing?.peaks.mix
-        ? { mix: existing.peaks.mix }
-        : {};
+  let basePeaks: CachedSessionPeaks["peaks"] = {};
+  if (existing?.version === version) {
+    basePeaks = existing.peaks;
+  } else if (existing?.peaks.mix) {
+    basePeaks = { mix: existing.peaks.mix };
+  }
   const merged = { ...basePeaks, ...added };
   peaksCache.set(sessionId, { version, peaks: merged });
   while (peaksCache.size > MAX_PEAKS_CACHE_ENTRIES) {
@@ -119,7 +131,13 @@ function putCachePeaks(
   return merged;
 }
 
-async function fetchPeaksForSession(session: Session, seq: number): Promise<void> {
+/** The song as the interface knows it now, if `session` is still the open one. */
+function currentVersionOf(session: Session): Session | null {
+  const { current } = sessionStore.getState();
+  return current?.id === session.id ? current : null;
+}
+
+async function fetchPeaksForSession(session: Session): Promise<void> {
   const sources = initialSourcesForSession(session);
   if (sources.length === 0) return;
 
@@ -127,7 +145,9 @@ async function fetchPeaksForSession(session: Session, seq: number): Promise<void
   const missing = sources.filter((source) => !(source in entry.peaks));
   if (missing.length === 0) {
     sessionStore.setState((prev) =>
-      prev.current?.id === session.id ? { ...prev, peaks: { ...entry.peaks, ...prev.peaks } } : prev,
+      prev.current?.id === session.id
+        ? { ...prev, peaks: { ...prev.peaks, ...entry.peaks } }
+        : prev,
     );
     return;
   }
@@ -144,16 +164,18 @@ async function fetchPeaksForSession(session: Session, seq: number): Promise<void
     return;
   }
 
-  const merged = putCachePeaks(session.id, entry.version, decoded);
-
-  if (seq !== openRequestSeq && sessionStore.getState().current?.id !== session.id) {
-    return;
+  // A new split may have replaced the stems in the meantime. The mix never changes.
+  const current = currentVersionOf(session);
+  if (current && sessionCacheVersion(current) !== entry.version) {
+    if (!decoded.mix) return;
+    decoded = { mix: decoded.mix };
   }
 
-  sessionStore.setState((prev) => {
-    if (prev.current?.id !== session.id) return prev;
-    return { ...prev, peaks: { ...prev.peaks, ...merged } };
-  });
+  const version = current ? sessionCacheVersion(current) : entry.version;
+  const merged = putCachePeaks(session.id, version, decoded);
+  sessionStore.setState((prev) =>
+    prev.current?.id === session.id ? { ...prev, peaks: { ...prev.peaks, ...merged } } : prev,
+  );
 }
 
 export async function ensureMixPeaks(sessionId?: string): Promise<void> {
@@ -176,7 +198,6 @@ export async function ensureMixPeaks(sessionId?: string): Promise<void> {
   const existingReq = pendingMixRequests.get(target.id);
   if (existingReq) return existingReq;
 
-  const version = entry.version;
   const req = (async () => {
     try {
       const buffer = await invoke("get_session_peaks", {
@@ -186,6 +207,7 @@ export async function ensureMixPeaks(sessionId?: string): Promise<void> {
       });
       const decoded = decodeSessionPeaksBinary(buffer);
       if (!decoded.mix) return;
+      const version = sessionCacheVersion(currentVersionOf(target) ?? target);
       putCachePeaks(target.id, version, { mix: decoded.mix });
       sessionStore.setState((prev) =>
         prev.current?.id === target.id
@@ -229,7 +251,18 @@ export async function openSession(
   const seq = ++openRequestSeq;
   clearRevealTimer();
   sessionStore.setState((prev) => ({ ...prev, loading: true, revealing: false }));
-  const session = await invoke("get_session", { sessionId });
+  let session: Session;
+  try {
+    session = await invoke("get_session", { sessionId });
+  } catch (err) {
+    if (seq === openRequestSeq) {
+      sessionStore.setState((prev) => ({ ...prev, loading: false }));
+    }
+    throw err;
+  }
+  if (isSplitRunning(session.status)) {
+    trackSplit(session);
+  }
   if (seq !== openRequestSeq) {
     return session;
   }
@@ -248,14 +281,15 @@ export async function openSession(
     splitOptions: initialOptions,
     modeTouchedByUser: false,
     estimate: null,
-    splitProgress:
-      session.status === "splitting" || session.status === "queued" ? existingProgress : null,
+    splitProgress: isSplitRunning(session.status) ? existingProgress : null,
+    choosingSplit: false,
+    cancellingSplit: false,
     revealToken: 0,
     revealing: false,
     loading: false,
   });
 
-  const tasks: Promise<unknown>[] = [fetchPeaksForSession(session, seq)];
+  const tasks: Promise<unknown>[] = [fetchPeaksForSession(session)];
   if (session.status === "imported" || session.status === "failed") {
     tasks.push(refreshSplitEstimate(session.id, initialOptions));
   }
@@ -264,9 +298,45 @@ export async function openSession(
 }
 
 export function closeSession(): void {
+  const { current, loading } = sessionStore.getState();
+  if (!current && !loading) return;
   openRequestSeq++;
   clearRevealTimer();
   sessionStore.setState(initialSessionState());
+}
+
+/** Shows the split choices for the open, finished song, starting from the ones it was split with. */
+export function openSplitChoices(): void {
+  const { current } = sessionStore.getState();
+  if (current?.status !== "ready") return;
+  const splitOptions: SplitOptions = {
+    mode: current.split?.mode ?? current.suggestedMode,
+    quality: current.split?.quality ?? sessionStore.getState().splitOptions.quality,
+  };
+  sessionStore.setState((prev) => ({
+    ...prev,
+    choosingSplit: true,
+    splitOptions,
+    estimate: null,
+  }));
+  void ensureMixPeaks(current.id);
+  void refreshSplitEstimate(current.id, splitOptions);
+}
+
+export function closeSplitChoices(): void {
+  sessionStore.setState((prev) => ({ ...prev, choosingSplit: false }));
+}
+
+/** Whether the split choices are on screen, so their time estimate has to be kept up to date. */
+export function isChoosingSplit(state: SessionState): boolean {
+  const status = state.current?.status;
+  return status === "imported" || status === "failed" || state.choosingSplit;
+}
+
+export function setCancellingSplit(sessionId: string, cancellingSplit: boolean): void {
+  sessionStore.setState((prev) =>
+    prev.current?.id === sessionId ? { ...prev, cancellingSplit } : prev,
+  );
 }
 
 export function setSplitMode(mode: SplitMode): void {
@@ -290,19 +360,22 @@ export function setSplitQuality(quality: Quality): void {
   void refreshSplitEstimate(prev.current?.id, nextOptions);
 }
 
-export function applySessionUpdated(updated: Session): void {
+/** Takes in a change to the open song. `outcome` says how its split ended, if it just did. */
+export function applySessionUpdated(updated: Session, outcome: SplitOutcome | null = null): void {
   const prev = sessionStore.getState();
   if (!prev.current || prev.current.id !== updated.id) return;
 
-  const wasSplitting = prev.current.status === "splitting" || prev.current.status === "queued";
-  const becameReady = wasSplitting && updated.status === "ready";
+  const running = isSplitRunning(updated.status);
+  const becameReady = isSplitRunning(prev.current.status) && updated.status === "ready";
   const nextMode =
     !prev.modeTouchedByUser && updated.status === "imported"
       ? updated.suggestedMode
       : prev.splitOptions.mode;
   const nextOptions: SplitOptions = { ...prev.splitOptions, mode: nextMode };
 
-  if (becameReady) {
+  // Only new stems are worth the reveal. A cancelled or failed split brings back the old ones.
+  const reveal = outcome === "finished";
+  if (reveal) {
     clearRevealTimer();
     revealTimer = setTimeout(() => {
       revealTimer = null;
@@ -310,18 +383,28 @@ export function applySessionUpdated(updated: Session): void {
     }, 900);
   }
 
+  // New stems need new waveforms, even where a stem of the same name was drawn before.
+  let peaks = prev.peaks;
+  if (reveal) {
+    peaks = prev.peaks.mix ? { mix: prev.peaks.mix } : {};
+  }
+
   sessionStore.setState({
     ...prev,
     current: updated,
+    peaks,
     splitOptions: nextOptions,
-    splitProgress:
-      updated.status === "splitting" || updated.status === "queued" ? prev.splitProgress : null,
-    revealToken: becameReady ? prev.revealToken + 1 : prev.revealToken,
-    revealing: becameReady ? true : prev.revealing,
+    splitProgress: running ? prev.splitProgress : null,
+    choosingSplit: prev.choosingSplit && !running,
+    cancellingSplit: prev.cancellingSplit && running,
+    revealToken: reveal ? prev.revealToken + 1 : prev.revealToken,
+    revealing: reveal ? true : prev.revealing,
   });
 
-  if (becameReady) {
-    void fetchPeaksForSession(updated, openRequestSeq);
+  if (running) {
+    void ensureMixPeaks(updated.id);
+  } else if (becameReady) {
+    void fetchPeaksForSession(updated);
   } else if (updated.status === "imported" || updated.status === "failed") {
     void refreshSplitEstimate(updated.id, nextOptions);
   }

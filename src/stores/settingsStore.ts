@@ -25,6 +25,7 @@ const initialSettingsState = (): SettingsState => ({
     cpuThreads: 4,
     modelsDir: "",
     libraryDir: "",
+    defaultExportDir: null,
     libraryBytes: 0,
   },
   loaded: false,

@@ -117,23 +117,29 @@ export function formatSessionDate(iso: string, nowMs: number = Date.now()): stri
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "";
   const now = new Date(nowMs);
-  const startOfToday = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
-  const startOfTarget = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+  // Calendar days in the user's own time zone. Date.UTC only makes every day 24 hours
+  // long, so a change to or from daylight saving time cannot shift the count.
+  const startOfToday = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+  const startOfTarget = Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
   const diffDays = Math.round((startOfToday - startOfTarget) / 86_400_000);
   if (diffDays === 0) return "Today";
   if (diffDays === 1) return "Yesterday";
-  if (d.getUTCFullYear() === now.getUTCFullYear()) {
-    return `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}`;
-  }
-  return `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}, ${d.getUTCFullYear()}`;
+  const monthAndDay = `${MONTHS[d.getMonth()]} ${d.getDate()}`;
+  return d.getFullYear() === now.getFullYear() ? monthAndDay : `${monthAndDay}, ${d.getFullYear()}`;
 }
 
+/** Seconds between ruler labels, chosen so that no more than about a dozen are drawn. */
 export function rulerTickInterval(durationSec: number): number {
   if (durationSec <= 45) return 5;
   if (durationSec <= 100) return 15;
   if (durationSec <= 360) return 30;
   if (durationSec <= 720) return 60;
-  return 120;
+  if (durationSec <= 1440) return 120;
+  if (durationSec <= 3600) return 300;
+  if (durationSec <= 7200) return 600;
+  if (durationSec <= 10800) return 900;
+  if (durationSec <= 21600) return 1800;
+  return 3600;
 }
 
 /**
@@ -157,6 +163,42 @@ export function formatImportedModelsNotice(count: number): string {
     return "None of those files is a SplitSound model.";
   }
   return `Added ${count} ${count === 1 ? "model" : "models"}`;
+}
+
+export function countFiles(count: number): string {
+  return `${count} ${count === 1 ? "file" : "files"}`;
+}
+
+/** Shortens a song title or file name for a sentence, so the rest of the sentence stays readable. */
+export function shortName(name: string, maxLength = 60): string {
+  if (name.length <= maxLength) return name;
+  return `${name.slice(0, maxLength - 1).trimEnd()}\u2026`;
+}
+
+export interface ImportFailure {
+  fileName: string;
+  message: string;
+}
+
+const MAX_LISTED_FAILURES = 3;
+
+/** One notice for every file that couldn't be added: "Broken.mp3: This file is damaged..." */
+export function formatImportFailures(failures: readonly ImportFailure[]): string {
+  const sentences: string[] = [];
+  for (const { fileName, message } of failures.slice(0, MAX_LISTED_FAILURES)) {
+    sentences.push(`${shortName(fileName)}: ${message}`);
+  }
+  const unlisted = failures.length - sentences.length;
+  if (unlisted > 0) {
+    sentences.push(`${unlisted} more couldn't be added.`);
+  }
+  return sentences.join(" ");
+}
+
+/** "Drums", "Drums and Bass", "Vocals, Drums and Bass" */
+export function joinNames(names: readonly string[]): string {
+  if (names.length <= 1) return names[0] ?? "";
+  return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
 }
 
 /**

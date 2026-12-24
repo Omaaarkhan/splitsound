@@ -58,6 +58,9 @@ let pendingSeekEdits = 0;
 let pendingSourceEdits = 0;
 let pendingLoopEdits = 0;
 
+/** Counts loads and unloads, so a slow reply can tell that a later one has replaced it. */
+let playbackLoadSeq = 0;
+
 function perfNow(): number {
   return typeof performance !== "undefined" ? performance.now() : Date.now();
 }
@@ -185,8 +188,13 @@ export function getInterpolatedPositionSec(nowPerfMs: number = perfNow()): numbe
   }
   const elapsedSec = Math.max(0, Math.min(0.12, (nowPerfMs - currentTickPerfMs) / 1000));
   const raw = currentTickPos + elapsedSec;
-  if (playback.loop && raw > playback.loop.endSec) {
-    return playback.loop.startSec;
+  // The player only goes back to the start when it crosses the end of the loop from
+  // inside. A head placed beyond the loop plays on to the end of the song.
+  const { loop } = playback;
+  const insideLoop =
+    loop !== null && currentTickPos >= loop.startSec && currentTickPos < loop.endSec;
+  if (insideLoop && raw > loop.endSec) {
+    return loop.startSec;
   }
   return Math.max(0, Math.min(playback.durationSec, raw));
 }
@@ -280,16 +288,22 @@ export function isChannelAudible(
 }
 
 export async function loadPlaybackSession(sessionId: string): Promise<PlaybackState> {
+  const seq = ++playbackLoadSeq;
   clearPendingGuards();
   const state = await invoke("playback_load", { sessionId });
-  applyPlaybackState(state);
+  if (seq === playbackLoadSeq) {
+    applyPlaybackState(state);
+  }
   return state;
 }
 
 export async function unloadPlaybackSession(): Promise<void> {
+  const seq = ++playbackLoadSeq;
   stopRafLoop();
   clearPendingGuards();
   await invoke("playback_unload");
+  // Another song may have been loaded while this one was being unloaded.
+  if (seq !== playbackLoadSeq) return;
   currentLevels = {};
   currentTickPos = 0;
   playbackStore.setState(initialPlaybackStoreState());
@@ -582,4 +596,16 @@ export async function toggleLoop(): Promise<void> {
     lastLoopRegion: nextLoop ?? prev.lastLoopRegion,
   }));
   return sendLoopRegion(nextLoop);
+}
+
+/** Turns the loop off and forgets the marked section, so Loop repeats the whole song again. */
+export async function clearLoopRegion(): Promise<void> {
+  const { playback } = playbackStore.getState();
+  if (!playback.sessionId) return;
+  playbackStore.setState((prev) => ({
+    ...prev,
+    playback: { ...prev.playback, loop: null },
+    lastLoopRegion: null,
+  }));
+  return sendLoopRegion(null);
 }

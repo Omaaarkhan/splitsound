@@ -58,9 +58,15 @@
   background: var(--plate-lo);
   color: var(--ink-2);
   font-size: var(--text-sm);
-  display: flex;
-  align-items: center;
+  line-height: 28px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.export-note {
+  font-size: var(--text-sm);
+  color: var(--ink-2);
+  line-height: 1.45;
+  max-width: 58ch;
 }

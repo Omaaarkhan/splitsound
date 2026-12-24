@@ -1,17 +1,19 @@
 import { useCallback, useEffect } from "react";
-import { invoke } from "./ipc/client";
+import type { StemId } from "./ipc/contract";
 import { pickAudioFiles, subscribeWindowFileDrop } from "./ipc/platform";
 import { useShallowStore } from "./stores/createStore";
 import {
   bootstrapApp,
   goHome,
   importAudioPaths,
+  importModelFiles,
   openSongById,
+  requestCancelSplit,
   requestModelDownload,
   requestStartSplit,
+  startInstallUpdate,
 } from "./stores/index";
 import { clearAllLibrary, deleteLibrarySession } from "./stores/libraryStore";
-import { markUserCancelledDownloads } from "./stores/modelsStore";
 import {
   seekPlayback,
   seekPlaybackBy,
@@ -19,14 +21,15 @@ import {
   toggleChannelSolo,
   togglePlayback,
 } from "./stores/playbackStore";
-import { sessionStore, setSplitMode } from "./stores/sessionStore";
+import { closeSplitChoices, sessionStore, setSplitMode } from "./stores/sessionStore";
 import { settingsStore } from "./stores/settingsStore";
-import { closePanel, openPanel, setDraggingFiles, showNotice, uiStore } from "./stores/uiStore";
-import { COPY, formatIpcError } from "./utils/errors";
+import { closePanel, openPanel, reportErrors, setDraggingFiles, uiStore } from "./stores/uiStore";
+import { COPY } from "./utils/errors";
+import { resolveShortcut, type Shortcut } from "./utils/shortcuts";
 import { sortStemsForDisplay } from "./utils/stems";
 import { TopBar } from "./components/TopBar";
 import { TransportBar } from "./components/TransportBar";
-import { NoticeBar } from "./components/NoticeBar";
+import { NoticeStack } from "./components/NoticeBar";
 import { TooltipLayer } from "./components/primitives/Tooltip";
 import { HomeView } from "./screens/HomeView";
 import { PreSplitView } from "./screens/PreSplitView";
@@ -47,22 +50,84 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return false;
 }
 
-function isSliderOrInteractiveRole(target: EventTarget | null): boolean {
+const ARROW_KEY_ROLES = new Set(["slider", "listbox", "option", "radio"]);
+
+function targetUsesArrows(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
-  const role = target.getAttribute("role");
-  return role === "slider" || role === "listbox" || role === "option";
+  if (target.getAttribute("aria-haspopup") === "listbox") return true;
+  return ARROW_KEY_ROLES.has(target.getAttribute("role") ?? "");
+}
+
+/**
+ * The button last clicked with the pointer, until Tab moves the focus on. `:focus-visible`
+ * can't tell: it starts to match such a button as soon as any key is pressed.
+ */
+let clickedButton: Element | null = null;
+
+function targetUsesSpace(target: EventTarget | null): boolean {
+  return target instanceof HTMLButtonElement && target !== clickedButton;
+}
+
+/** The stem in the given lane, counted from 1 at the top. */
+function stemInLane(lane: number): StemId | null {
+  const { current } = sessionStore.getState();
+  if (!current) return null;
+  const present = sortStemsForDisplay(current.stems).filter((s) => s.present);
+  return present[lane - 1]?.id ?? null;
+}
+
+async function chooseFile(): Promise<void> {
+  const paths = await pickAudioFiles();
+  if (paths.length > 0) {
+    await importAudioPaths(paths);
+  }
+}
+
+function runShortcut(shortcut: Shortcut): void {
+  switch (shortcut.type) {
+    case "choose-file":
+      reportErrors(chooseFile());
+      break;
+    case "open-settings":
+      openPanel({ type: "settings" });
+      break;
+    case "open-export":
+      openPanel({ type: "export" });
+      break;
+    case "toggle-playback":
+      reportErrors(togglePlayback());
+      break;
+    case "seek-by":
+      reportErrors(seekPlaybackBy(shortcut.deltaSec));
+      break;
+    case "seek-to-start":
+      reportErrors(seekPlayback(0));
+      break;
+    case "solo":
+    case "mute": {
+      const stemId = stemInLane(shortcut.lane);
+      if (stemId === null) break;
+      const toggle = shortcut.type === "solo" ? toggleChannelSolo : toggleChannelMute;
+      reportErrors(toggle(stemId));
+      break;
+    }
+    case "swallow":
+      break;
+  }
 }
 
 export default function App() {
-  const { session } = useShallowStore(sessionStore, (s) => ({
+  const { session, choosingSplit } = useShallowStore(sessionStore, (s) => ({
     session: s.current,
+    choosingSplit: s.choosingSplit,
   }));
   const { platform } = useShallowStore(settingsStore, (s) => ({
     platform: s.appInfo.platform,
   }));
-  const { panel, notice, draggingFiles } = useShallowStore(uiStore, (s) => ({
+  const { panel, notice, importing, draggingFiles } = useShallowStore(uiStore, (s) => ({
     panel: s.panel,
     notice: s.notice,
+    importing: s.importing,
     draggingFiles: s.draggingFiles,
   }));
 
@@ -71,21 +136,21 @@ export default function App() {
     let unlistenEvents: (() => void) | null = null;
     let unlistenDrop: (() => void) | null = null;
 
-    void bootstrapApp().then((fn) => {
+    const events = bootstrapApp().then((fn) => {
       if (disposed) fn();
       else unlistenEvents = fn;
     });
+    reportErrors(events);
 
-    void subscribeWindowFileDrop({
+    const drops = subscribeWindowFileDrop({
       onDragEnter: () => setDraggingFiles(true),
       onDragLeave: () => setDraggingFiles(false),
-      onDrop: (paths) => {
-        void importAudioPaths(paths);
-      },
+      onDrop: (paths) => reportErrors(importAudioPaths(paths)),
     }).then((fn) => {
       if (disposed) fn();
       else unlistenDrop = fn;
     });
+    reportErrors(drops);
 
     return () => {
       disposed = true;
@@ -94,16 +159,9 @@ export default function App() {
     };
   }, []);
 
-  const handleChooseFile = useCallback(async () => {
-    const paths = await pickAudioFiles();
-    if (paths.length > 0) {
-      await importAudioPaths(paths);
-    }
+  const handleChooseFile = useCallback(() => {
+    reportErrors(chooseFile());
   }, []);
-
-  const triggerChooseFile = useCallback(() => {
-    void handleChooseFile();
-  }, [handleChooseFile]);
 
   const handleGoHome = useCallback(() => {
     void goHome();
@@ -132,109 +190,37 @@ export default function App() {
     }
   }, []);
 
-  const handleCancelSplit = useCallback(async () => {
-    const cur = sessionStore.getState().current;
-    if (!cur) return;
-    markUserCancelledDownloads();
-    try {
-      await invoke("cancel_split", { sessionId: cur.id });
-      showNotice(COPY.splitCancelled);
-    } catch (err) {
-      showNotice(formatIpcError(err), { tone: "error" });
-    }
+  const handleCancelSplit = useCallback(() => {
+    void requestCancelSplit();
   }, []);
 
-  const triggerCancelSplit = useCallback(() => {
-    void handleCancelSplit();
-  }, [handleCancelSplit]);
-
   useEffect(() => {
+    const onPointerDown = (e: PointerEvent) => {
+      clickedButton = e.target instanceof Element ? e.target.closest("button") : null;
+    };
     const onKeyDown = (e: KeyboardEvent) => {
-      const mod = e.metaKey || e.ctrlKey;
-      const keyLower = e.key.toLowerCase();
-
-      if (mod && keyLower === "o") {
-        e.preventDefault();
-        void handleChooseFile();
-        return;
-      }
-
-      if (mod && keyLower === ",") {
-        e.preventDefault();
-        openPanel({ type: "settings" });
-        return;
-      }
-
-      if (mod && keyLower === "e") {
-        const cur = sessionStore.getState().current;
-        if (cur?.status === "ready") {
-          e.preventDefault();
-          openPanel({ type: "export" });
-        }
-        return;
-      }
-
-      // Skip playback/mixer shortcuts while a panel is open or typing in an input
-      if (uiStore.getState().panel.type !== "none") return;
-      if (isEditableTarget(e.target)) return;
-
-      const cur = sessionStore.getState().current;
-      if (!cur) return;
-
-      if (e.code === "Space") {
-        // Allow focused buttons/checkboxes to keep normal Space activation
-        if (
-          e.target instanceof HTMLElement &&
-          (e.target.tagName === "BUTTON" || e.target.getAttribute("role") === "radio")
-        ) {
-          return;
-        }
-        e.preventDefault();
-        void togglePlayback();
-        return;
-      }
-
-      if (isSliderOrInteractiveRole(e.target)) return;
-
-      if (e.key === "ArrowLeft") {
-        e.preventDefault();
-        void seekPlaybackBy(-5);
-        return;
-      }
-
-      if (e.key === "ArrowRight") {
-        e.preventDefault();
-        void seekPlaybackBy(5);
-        return;
-      }
-
-      if (e.key === "Home") {
-        e.preventDefault();
-        void seekPlayback(0);
-        return;
-      }
-
-      if (cur.status === "ready" && !mod && !e.altKey) {
-        const match = /^Digit([1-6])$/.exec(e.code);
-        if (match) {
-          const idx = Number(match[1]) - 1;
-          const ordered = sortStemsForDisplay(cur.stems).filter((s) => s.present);
-          const stem = ordered[idx];
-          if (stem) {
-            e.preventDefault();
-            if (e.shiftKey) {
-              void toggleChannelMute(stem.id);
-            } else {
-              void toggleChannelSolo(stem.id);
-            }
-          }
-        }
-      }
+      if (e.key === "Tab") clickedButton = null;
+      const { current, choosingSplit: choosing } = sessionStore.getState();
+      const shortcut = resolveShortcut(e, {
+        panelOpen: uiStore.getState().panel.type !== "none",
+        songOpen: current !== null,
+        stemsShown: current?.status === "ready" && !choosing,
+        editing: isEditableTarget(e.target),
+        targetUsesArrows: targetUsesArrows(e.target),
+        targetUsesSpace: targetUsesSpace(e.target),
+      });
+      if (!shortcut) return;
+      e.preventDefault();
+      runShortcut(shortcut);
     };
 
+    window.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleChooseFile]);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, []);
 
   const showTransport = session !== null;
 
@@ -250,26 +236,32 @@ export default function App() {
       {session === null ? (
         <HomeView
           draggingFiles={draggingFiles}
-          onChooseFile={triggerChooseFile}
+          onChooseFile={handleChooseFile}
           onOpenSession={handleOpenSession}
           onRequestRemove={handleRequestRemove}
         />
-      ) : session.status === "ready" ? (
+      ) : session.status === "ready" && !choosingSplit ? (
         <StemsView session={session} />
       ) : session.status === "splitting" || session.status === "queued" ? (
-        <SplittingView session={session} onCancel={triggerCancelSplit} />
+        <SplittingView session={session} onCancel={handleCancelSplit} />
       ) : (
-        <PreSplitView session={session} onStartSplit={handleStartSplit} />
+        <PreSplitView
+          session={session}
+          onStartSplit={handleStartSplit}
+          onBackToStems={session.status === "ready" ? closeSplitChoices : undefined}
+        />
       )}
 
       {showTransport ? (
-        <TransportBar session={session} onOpenExport={handleOpenExport} />
+        <TransportBar
+          session={session}
+          showExport={!choosingSplit}
+          onOpenExport={handleOpenExport}
+        />
       ) : null}
 
-      {notice ? <NoticeBar notice={notice} aboveTransport={showTransport} /> : null}
-
       {panel.type === "export" && session?.status === "ready" ? (
-        <ExportPanel session={session} onClose={closePanel} />
+        <ExportPanel key={session.id} session={session} onClose={closePanel} />
       ) : null}
 
       {panel.type === "settings" ? (
@@ -285,10 +277,10 @@ export default function App() {
         <ConsentPanel
           request={panel.request}
           onCancel={() => {
-            if (panel.request.kind === "model") {
-              openPanel({ type: "settings" });
-            } else {
+            if (panel.request.kind === "split") {
               closePanel();
+            } else {
+              openPanel({ type: "settings" });
             }
           }}
           onAccept={() => {
@@ -298,7 +290,11 @@ export default function App() {
               void requestStartSplit(req.sessionId, req.options, true);
             } else {
               openPanel({ type: "settings" });
-              void requestModelDownload(req.model, true);
+              if (req.kind === "import") {
+                void importModelFiles(req.paths, true);
+              } else {
+                void requestModelDownload(req.model, true);
+              }
             }
           }}
           onSplitWithout={
@@ -307,7 +303,9 @@ export default function App() {
                   const req = panel.request;
                   if (req.kind !== "split") return;
                   closePanel();
-                  setSplitMode("band");
+                  if (sessionStore.getState().current?.id === req.sessionId) {
+                    setSplitMode("band");
+                  }
                   void requestStartSplit(req.sessionId, { ...req.options, mode: "band" }, false);
                 }
               : undefined
@@ -324,9 +322,7 @@ export default function App() {
           onConfirm={() => {
             const id = panel.sessionId;
             closePanel();
-            void deleteLibrarySession(id).catch((err) => {
-              showNotice(formatIpcError(err), { tone: "error" });
-            });
+            reportErrors(deleteLibrarySession(id));
           }}
         />
       ) : null}
@@ -339,9 +335,20 @@ export default function App() {
           onCancel={() => openPanel({ type: "settings" })}
           onConfirm={() => {
             openPanel({ type: "settings" });
-            void clearAllLibrary().catch((err) => {
-              showNotice(formatIpcError(err), { tone: "error" });
-            });
+            reportErrors(clearAllLibrary());
+          }}
+        />
+      ) : null}
+
+      {panel.type === "confirm-update" ? (
+        <ConfirmPanel
+          title="Update and restart"
+          body={COPY.confirmUpdate}
+          confirmLabel="Update and restart"
+          onCancel={closePanel}
+          onConfirm={() => {
+            closePanel();
+            void startInstallUpdate(true);
           }}
         />
       ) : null}
@@ -350,7 +357,17 @@ export default function App() {
         <LicensesPanel onClose={() => openPanel({ type: "settings" })} />
       ) : null}
 
-      <TooltipLayer resetKey={`${session?.id ?? ""}:${session?.status ?? ""}:${panel.type}`} />
+      <NoticeStack notice={notice} importing={importing} aboveTransport={showTransport} />
+
+      {draggingFiles && session !== null ? (
+        <div className="drop-overlay">
+          <p className="drop-overlay__text">Drop to add to your library</p>
+        </div>
+      ) : null}
+
+      <TooltipLayer
+        resetKey={`${session?.id ?? ""}:${session?.status ?? ""}:${choosingSplit}:${panel.type}`}
+      />
     </div>
   );
 }
