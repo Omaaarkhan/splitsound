@@ -12,7 +12,9 @@
   z-index: 110;
 }
 
+/* With a song open it stays clear of the strip, where the main button is. */
 .notice-stack--above-transport {
+  left: calc(var(--strip-width) + var(--space-6));
   bottom: calc(var(--transport-height) + var(--space-5));
 }
 
@@ -47,6 +49,7 @@
 }
 
 .notice__actions {
+  margin-left: auto;
   display: flex;
   align-items: center;
   gap: var(--space-4);
