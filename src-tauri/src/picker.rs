@@ -191,7 +191,12 @@ async fn open<R: Runtime>(
 /// paths returned by the native picker. No other dialog IPC is exposed.
 pub(crate) fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new("dialog")
-        .invoke_handler(tauri::generate_handler![open])
+        // Without the attribute, packaged builds take `open` for an app command
+        // that no capability allows and leave it out (`removeUnusedCommands`).
+        .invoke_handler(tauri::generate_handler![
+            #![plugin(dialog)]
+            open
+        ])
         .build()
 }
 
