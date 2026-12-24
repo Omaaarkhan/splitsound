@@ -44,7 +44,14 @@ runtime.
    again on the "other" stem to name what is left in it.
 5. **Keep.** Stems are stored as 32-bit float WAV in the session folder. The
    mixer memory-maps them for playback; export converts them to the format the
-   user picks.
+   user picks. An export is all or nothing: if it fails or is cancelled, the
+   files it already wrote are deleted again. If splitting a song again fails,
+   the stems of the earlier split stay in use.
+6. **Drag.** Dragging a stem out of the window hands over a copy with a
+   readable name. Music programs may refer to that copy instead of taking their
+   own, so it is kept in the app data folder (`dragged/<session id>/`) across
+   restarts. It is deleted with its song, or when it has not been dragged for
+   30 days.
 
 ## Processes and threads
 
@@ -54,6 +61,11 @@ One process. The webview draws the interface. Rust owns everything else:
 - a mixer thread that reads the memory-mapped stems, applies gain, mute and
   solo, resamples to the output device rate and feeds a lock-free ring buffer,
 - the audio callback, which only copies out of that ring buffer.
+
+On quit, every job is told to stop before any is waited for, and the wait has a
+limit. While a split is queued or running, or an export is running, closing the
+window asks first and an update is not installed. On macOS the computer is kept
+from falling asleep during a split.
 
 ## Models
 
@@ -90,7 +102,10 @@ The app opens files from the internet (songs) and downloads large binaries
 is accepted only if it comes over HTTPS, is no larger than the manifest says,
 and its SHA-256 matches, both for the compressed file and for the decompressed
 ONNX file. Decompression is bounded by the expected size. Installation is
-write-to-temp then rename. The digest is checked again when a model is loaded.
+write-to-temp then rename. A broken connection is resumed where it stopped,
+and the size limit and the digest cover the file as a whole, not its parts.
+The digest is checked again when a model is loaded; a file that fails is
+deleted, so that it can be downloaded again.
 Files the user imports by hand are accepted only if they match a pinned
 digest. There is no way to load an arbitrary model.
 
@@ -122,7 +137,11 @@ Policy (no remote content, no inline script), no shell access, only the
 Tauri capabilities the app uses. Text from tags is rendered as text. Every
 command validates its arguments: session ids are checked against a fixed
 pattern and resolved inside the library folder, file names are sanitised, and
-`reveal_path` only accepts paths the app itself produced.
+`reveal_path` only accepts paths the app itself produced. Files are only read
+from, and exports only written to, places the user picked in a native dialog,
+dropped on the window or opened with the app. The one exception is the default
+export folder, "SplitSound" in the user's music folder, which the shell chooses
+itself. That trust covers exactly that folder.
 
 **Updates are signed.** The updater only installs releases signed with the
 project's key, and each signature is bound to its version so an old build

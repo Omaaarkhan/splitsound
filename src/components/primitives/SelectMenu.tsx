@@ -29,6 +29,8 @@ export function SelectMenu<T extends string | number>({
     ),
   );
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const activeOptionRef = useRef<HTMLLIElement | null>(null);
   const listId = useId();
 
   useEffect(() => {
@@ -42,6 +44,13 @@ export function SelectMenu<T extends string | number>({
     return () => window.removeEventListener("mousedown", onPointerDown);
   }, [open]);
 
+  useEffect(() => {
+    if (open) {
+      activeOptionRef.current?.scrollIntoView({ block: "nearest" });
+    }
+  }, [open, activeIndex]);
+
+  const optionId = (index: number) => `${listId}-${index}`;
   const selected = options.find((o) => o.value === value) ?? options[0];
 
   const openMenu = () => {
@@ -51,6 +60,8 @@ export function SelectMenu<T extends string | number>({
     );
     setActiveIndex(idx);
     setOpen(true);
+    // On macOS a click doesn't focus a button, and the list is worked from the trigger.
+    triggerRef.current?.focus();
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
@@ -87,6 +98,10 @@ export function SelectMenu<T extends string | number>({
         }
         setOpen(false);
         break;
+      case "Tab":
+        // The focus moves on, and the list only listens to keys on the trigger.
+        setOpen(false);
+        break;
       case "Escape":
         e.preventDefault();
         e.stopPropagation();
@@ -98,12 +113,14 @@ export function SelectMenu<T extends string | number>({
   return (
     <div ref={rootRef} className={className ? `select-menu ${className}` : "select-menu"}>
       <button
+        ref={triggerRef}
         type="button"
         className="select-menu__trigger"
         aria-label={label}
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={open ? listId : undefined}
+        aria-activedescendant={open ? optionId(activeIndex) : undefined}
         onClick={() => (open ? setOpen(false) : openMenu())}
         onKeyDown={handleKeyDown}
       >
@@ -125,6 +142,8 @@ export function SelectMenu<T extends string | number>({
             return (
               <li
                 key={String(opt.value)}
+                ref={isActive ? activeOptionRef : undefined}
+                id={optionId(idx)}
                 role="option"
                 aria-selected={isSelected}
                 className={classes}

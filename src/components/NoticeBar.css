@@ -1,10 +1,24 @@
-.notice {
+/* Above an open panel (100) and below tooltips (200). */
+.notice-stack {
   position: fixed;
   left: var(--space-6);
   right: var(--space-6);
   bottom: var(--space-6);
   max-width: 640px;
   margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  z-index: 110;
+}
+
+/* With a song open it stays clear of the strip, where the main button is. */
+.notice-stack--above-transport {
+  left: calc(var(--strip-width) + var(--space-6));
+  bottom: calc(var(--transport-height) + var(--space-5));
+}
+
+.notice {
   background: var(--plate-lo);
   border: 1px solid var(--well-deep);
   border-left: 3px solid var(--lamp);
@@ -14,12 +28,7 @@
   display: flex;
   align-items: center;
   gap: var(--space-5);
-  z-index: 90;
   animation: notice-in var(--dur-move) var(--ease-out);
-}
-
-.notice--above-transport {
-  bottom: calc(var(--transport-height) + var(--space-5));
 }
 
 .notice--error {
@@ -28,12 +37,19 @@
 
 .notice__text {
   flex: 1;
+  min-width: 0;
   font-size: var(--text-md);
   color: var(--ink);
   max-width: 58ch;
+  overflow-wrap: anywhere;
+}
+
+.notice__file {
+  font-weight: 600;
 }
 
 .notice__actions {
+  margin-left: auto;
   display: flex;
   align-items: center;
   gap: var(--space-4);

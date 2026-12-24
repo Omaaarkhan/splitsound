@@ -99,24 +99,37 @@ pub fn is_valid_session_id(id: &str) -> bool {
 
 /// Cooperative cancellation flag shared between the shell and the engine.
 #[derive(Debug, Clone, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
+pub struct CancelToken {
+    flag: Arc<AtomicBool>,
+    /// Set for a token made by [`CancelToken::child`].
+    parent: Option<Arc<CancelToken>>,
+}
 
 impl CancelToken {
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// A token for one part of a job: cancelling the job cancels the part,
+    /// cancelling the part leaves the rest of the job alone.
+    pub fn child(&self) -> Self {
+        CancelToken {
+            flag: Arc::default(),
+            parent: Some(Arc::new(self.clone())),
+        }
+    }
+
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.flag.store(true, Ordering::SeqCst);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.flag.load(Ordering::SeqCst) || self.parent.as_ref().is_some_and(|p| p.is_cancelled())
     }
 
     /// True if both handles control the same flag.
     pub fn same(&self, other: &CancelToken) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.flag, &other.flag)
     }
 }
 
@@ -489,6 +502,20 @@ mod tests {
         assert!(!is_valid_session_id("../../../../etc/passwd0000000000"));
         assert!(!is_valid_session_id(&format!("{}/", &id[..31])));
         assert!(!is_valid_session_id(&format!("{id}0")));
+    }
+
+    #[test]
+    fn child_tokens_follow_their_parent_but_not_the_other_way_round() {
+        let job = CancelToken::new();
+        let part = job.child();
+        part.cancel();
+        assert!(part.is_cancelled());
+        assert!(!job.is_cancelled());
+
+        let part = job.child();
+        assert!(!part.is_cancelled());
+        job.cancel();
+        assert!(part.is_cancelled());
     }
 
     #[test]

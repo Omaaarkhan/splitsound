@@ -15,27 +15,34 @@ use crate::audio::peaks::MAX_BUCKETS;
 use crate::audio::player::Player;
 use crate::engine::{
     CancelToken, Engine, EngineProgress, EngineResult, ExportItem, ExportJob, ScanOutcome,
-    SplitRequest,
+    SplitRequest, discard_exported,
 };
 use crate::ipc::*;
+use crate::keep_awake::KeepAwake;
 use crate::library::{Library, stem_path};
 use crate::settings::SettingsStore;
 use crate::util::{
     self, lock, now_iso8601, read_lock, sanitize_file_stem, unique_path, write_lock,
 };
-use crate::worker::{Cancelled, Job, Worker};
+use crate::worker::{Cancelled, Job, Task, TaskSet, Worker};
 
 /// Largest audio file accepted for import (4 GiB).
 pub const MAX_IMPORT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Largest model file accepted for manual import (8 GiB).
 pub const MAX_MODEL_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_TAG_CHARS: usize = 1024;
+/// How long quitting waits for cancelled work to stop.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 /// Maximum number of model download requests waiting behind the active one.
 const MAX_QUEUED_DOWNLOADS: usize = 32;
-/// Age after which another session's cached drag-out copies are pruned.
-/// Kept long enough that DAWs holding live file references to dragged stems
-/// during a working session are not disrupted.
-const DRAG_STALE_AFTER: Duration = Duration::from_secs(4 * 60 * 60);
+/// How long deleting a song waits for its split, and then for its scan, to stop.
+const REMOVE_WAIT: Duration = Duration::from_secs(15);
+/// Age after which a drag-out copy that nobody dragged again is deleted. A
+/// music program may refer to the copy instead of taking its own, so it has
+/// to outlive the app and the project the user is working on.
+const DRAG_STALE_AFTER: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// Folders in the cache that are only waiting to be deleted.
+const TRASH_PREFIXES: [&str; 3] = [".stems-trash-", ".lib-gc-", ".drag-trash-"];
 
 /// Folders the app owns.
 #[derive(Debug, Clone)]
@@ -48,7 +55,8 @@ pub struct AppPaths {
     pub library_dir: PathBuf,
     /// `<data>/models`
     pub models_dir: PathBuf,
-    /// `<cache>/drag`, emptied on every start.
+    /// `<data>/dragged/<session id>/<split>/`: copies of stems with readable
+    /// names, made for dragging them out. Kept until the song is deleted.
     pub drag_dir: PathBuf,
     /// `<cache>/engine`
     pub engine_cache_dir: PathBuf,
@@ -66,7 +74,7 @@ impl AppPaths {
         AppPaths {
             library_dir: data_dir.join("library"),
             models_dir: data_dir.join("models"),
-            drag_dir: cache_dir.join("drag"),
+            drag_dir: data_dir.join("dragged"),
             engine_cache_dir: cache_dir.join("engine"),
             settings_file: config_dir.join("settings.json"),
             data_dir,
@@ -86,24 +94,27 @@ impl AppPaths {
         )
     }
 
-    /// Creates the folders and empties the drag folder asynchronously.
+    /// Where earlier versions kept drag copies. The system may empty the
+    /// cache at any time, so they are in the data folder now.
+    fn old_drag_dir(&self) -> PathBuf {
+        self.cache_dir.join("drag")
+    }
+
+    /// Creates the folders, and deletes what an earlier run was still
+    /// deleting when it ended, on a background thread.
     pub fn prepare(&self) -> io::Result<()> {
-        if self.drag_dir.exists() {
-            let trash = self
-                .drag_dir
-                .with_file_name(format!(".drag-trash-{}", &util::new_session_id()[..8]));
-            match util::rename_retry(&self.drag_dir, &trash) {
-                Ok(()) => {
-                    let _ = std::thread::Builder::new()
-                        .name("splitsound-drag-gc".into())
-                        .spawn(move || {
-                            let _ = util::remove_dir_all_retry(&trash);
-                        });
-                }
-                Err(_) => {
-                    util::remove_dir_all_retry(&self.drag_dir)?;
-                }
-            }
+        // Listed before anything of this run can be among them.
+        let trash = self.leftover_trash();
+        if !trash.is_empty() {
+            let _ = std::thread::Builder::new()
+                .name("splitsound-trash-gc".into())
+                .spawn(move || {
+                    for dir in trash {
+                        if let Err(e) = util::remove_dir_all_retry(&dir) {
+                            log::warn!("couldn't remove {}: {e}", dir.display());
+                        }
+                    }
+                });
         }
         for d in [
             &self.data_dir,
@@ -116,6 +127,22 @@ impl AppPaths {
             fs::create_dir_all(d)?;
         }
         Ok(())
+    }
+
+    fn leftover_trash(&self) -> Vec<PathBuf> {
+        let Ok(entries) = fs::read_dir(&self.cache_dir) else {
+            return Vec::new();
+        };
+        let mut trash = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if TRASH_PREFIXES.iter().any(|p| name.starts_with(p))
+                && entry.file_type().is_ok_and(|t| t.is_dir())
+            {
+                trash.push(entry.path());
+            }
+        }
+        trash
     }
 }
 
@@ -153,7 +180,18 @@ pub struct CoreOptions {
     pub engine: EngineResult<Arc<dyn Engine>>,
     pub events: Arc<dyn EventSink>,
     pub audio: BackendFactory,
+    /// See [`default_export_dir`]. Not created until an export needs it.
+    pub default_export_dir: Option<PathBuf>,
     pub version: String,
+}
+
+/// The folder offered for the first export: "SplitSound" inside the first of
+/// `parents` (the user's music folder, then lesser choices) that exists.
+pub fn default_export_dir(parents: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    parents
+        .into_iter()
+        .find(|p| p.is_absolute() && p.is_dir())
+        .map(|p| p.join("SplitSound"))
 }
 
 /// Per-session read/write locks so session deletion and stem swaps wait for
@@ -187,34 +225,47 @@ impl Drop for RemovingGuard<'_> {
     }
 }
 
-/// Per-process drag cache generations so a re-split always writes new drag
-/// copies into a fresh subdirectory even if an earlier drag file could not be
-/// deleted (e.g. a DAW sharing lock on Windows).
-struct DragCopyState {
-    nonce: String,
-    generations: HashMap<String, u64>,
+/// Name of the folder for the drag copies of a session's current split. A
+/// new split gets a new one, so copies dragged earlier keep their audio even
+/// while a music program uses them.
+fn drag_generation(s: &Session) -> String {
+    let finished_at = s.split.as_ref().map_or("", |split| &split.finished_at);
+    let digits: String = finished_at.chars().filter(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        "0".into()
+    } else {
+        digits
+    }
 }
 
-impl DragCopyState {
-    fn new() -> Self {
-        Self {
-            nonce: util::new_session_id()[..8].to_string(),
-            generations: HashMap::new(),
-        }
-    }
+/// Which models are being fetched, and how far each has come.
+#[derive(Default)]
+struct DownloadState {
+    /// One entry per model of every accepted request, from the moment it is
+    /// queued until it has ended.
+    requested: Vec<String>,
+    /// Fraction received and when it was last sent to the UI.
+    received: HashMap<String, (f64, Instant)>,
+}
 
-    fn generation_dir_name(&self, id: &str) -> String {
-        let generation = self.generations.get(id).copied().unwrap_or(0);
-        format!("{}-{generation}", self.nonce)
-    }
+/// A model download in progress, on whichever worker runs it. Registered so
+/// that `cancel_model_downloads` finds it; cleans up when dropped.
+struct ModelDownload<'a> {
+    core: &'a AppCore,
+    ids: &'a [String],
+    task: Task<'a>,
+}
 
-    fn bump(&mut self, id: &str) {
-        let entry = self.generations.entry(id.to_string()).or_insert(0);
-        *entry = entry.saturating_add(1);
+impl ModelDownload<'_> {
+    /// Cancelled with the job that needs the models, or on its own.
+    fn token(&self) -> &CancelToken {
+        self.task.token()
     }
+}
 
-    fn forget(&mut self, id: &str) {
-        self.generations.remove(id);
+impl Drop for ModelDownload<'_> {
+    fn drop(&mut self) {
+        self.core.forget_downloads(self.ids);
     }
 }
 
@@ -229,17 +280,21 @@ pub struct AppCore {
     splits: Worker<SplitJob>,
     split_actions: Mutex<()>,
     scans: Worker<String>,
+    /// Held by the export that is running; others wait for it.
     exports: Mutex<()>,
+    /// Exports that are running or waiting, for `cancel_export` and quitting.
+    active_exports: TaskSet,
+    /// Where the first export goes unless the user picks another folder.
+    default_export_dir: Option<PathBuf>,
     /// Serializes concurrent `prepare_drag` calls; never acquired by
     /// `split_inner` or `remove_session`.
     drag_prepare: Mutex<()>,
-    /// Per-session drag cache generations (microsecond critical sections only;
-    /// never held across filesystem I/O or waits).
-    drag_state: Mutex<DragCopyState>,
     session_locks: SessionLocks,
     removing: Mutex<HashSet<String>>,
     downloads: Worker<DownloadJob>,
-    download_progress: Mutex<HashMap<String, (f64, Instant)>>,
+    download_state: Mutex<DownloadState>,
+    /// Downloads in progress on any of the workers.
+    active_downloads: TaskSet,
     /// Canonical paths handed to the UI (exports, drag files, export folders).
     handed_out: Mutex<HashSet<PathBuf>>,
     version: String,
@@ -259,6 +314,10 @@ fn terms_required(models: &[&ModelStatus]) -> IpcError {
             names.join(" and ")
         ),
     )
+}
+
+fn being_removed() -> IpcError {
+    IpcError::busy("This song is being removed.")
 }
 
 fn file_not_found() -> IpcError {
@@ -325,29 +384,79 @@ fn path_string(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
+/// Estimates how long a split still takes. Downloading and separating run at
+/// unrelated speeds, so each is measured on its own.
+struct TimeLeft {
+    /// Share of the progress bar taken by the download, 0 without one.
+    download_share: f64,
+    /// Seconds the split itself was planned to take.
+    planned_split: f64,
+    downloading: bool,
+    /// Where the current rate is measured from.
+    since: Instant,
+    from_fraction: f64,
+    estimate: Option<f64>,
+}
+
+impl TimeLeft {
+    fn new(now: Instant, download_share: f64, planned_split: f64) -> Self {
+        TimeLeft {
+            download_share,
+            planned_split,
+            downloading: false,
+            since: now,
+            from_fraction: 0.0,
+            estimate: None,
+        }
+    }
+
+    /// Takes the overall progress so far. Returns seconds, or `None` until
+    /// there is enough history.
+    fn update(&mut self, now: Instant, stage: SplitStage, fraction: f64) -> Option<f64> {
+        let downloading = stage == SplitStage::Downloading;
+        if self.downloading && !downloading {
+            self.since = now;
+            self.from_fraction = fraction;
+            self.estimate = None;
+        }
+        self.downloading = downloading;
+        // Progress within the part whose speed is being measured.
+        let (end, after) = if downloading {
+            (self.download_share, self.planned_split)
+        } else {
+            (1.0, 0.0)
+        };
+        let done = (fraction - self.from_fraction) / (end - self.from_fraction).max(1e-9);
+        let elapsed = now.saturating_duration_since(self.since).as_secs_f64();
+        if done >= 0.03 && elapsed >= 1.0 {
+            let raw = elapsed * (1.0 - done).max(0.0) / done + after;
+            self.estimate = Some(self.estimate.map_or(raw, |prev| prev * 0.7 + raw * 0.3));
+        }
+        self.estimate
+    }
+}
+
 /// Throttled, monotonic `split:progress` reporting with an ETA.
 struct Reporter<'a> {
     core: &'a AppCore,
     session_id: String,
-    started: Instant,
+    time_left: TimeLeft,
     last_emit: Option<Instant>,
     last_stage: Option<SplitStage>,
     fraction: f64,
-    eta: Option<f64>,
 }
 
 impl<'a> Reporter<'a> {
     const EVERY: Duration = Duration::from_millis(100);
 
-    fn new(core: &'a AppCore, session_id: &str) -> Self {
+    fn new(core: &'a AppCore, session_id: &str, download_share: f64, planned_split: f64) -> Self {
         Reporter {
             core,
             session_id: session_id.into(),
-            started: Instant::now(),
+            time_left: TimeLeft::new(Instant::now(), download_share, planned_split),
             last_emit: None,
             last_stage: None,
             fraction: 0.0,
-            eta: None,
         }
     }
 
@@ -371,11 +480,7 @@ impl<'a> Reporter<'a> {
         if !force && !stage_changed && self.last_emit.is_some_and(|t| now - t < Self::EVERY) {
             return;
         }
-        let elapsed = self.started.elapsed().as_secs_f64();
-        if self.fraction >= 0.03 && elapsed >= 1.0 {
-            let raw = elapsed * (1.0 - self.fraction) / self.fraction;
-            self.eta = Some(self.eta.map_or(raw, |prev| prev * 0.7 + raw * 0.3));
-        }
+        let time_left = self.time_left.update(now, stage, self.fraction);
         self.core
             .events
             .emit(AppEvent::SplitProgress(SplitProgress {
@@ -388,7 +493,7 @@ impl<'a> Reporter<'a> {
                 eta_sec: if self.fraction >= 1.0 {
                     Some(0.0)
                 } else {
-                    self.eta.map(|e| e.max(0.0).round())
+                    time_left.map(f64::round)
                 },
             }));
         self.last_emit = Some(now);
@@ -476,7 +581,6 @@ impl AppCore {
                 move |_key, msg| {
                     log::error!("model download panicked: {msg}");
                     if let Some(c) = w6.upgrade() {
-                        lock(&c.download_progress).clear();
                         c.models_changed();
                     }
                 },
@@ -493,12 +597,14 @@ impl AppCore {
                 split_actions: Mutex::new(()),
                 scans,
                 exports: Mutex::new(()),
+                active_exports: TaskSet::default(),
+                default_export_dir: opts.default_export_dir,
                 drag_prepare: Mutex::new(()),
-                drag_state: Mutex::new(DragCopyState::new()),
                 session_locks: SessionLocks::default(),
                 removing: Mutex::new(HashSet::new()),
                 downloads,
-                download_progress: Mutex::new(HashMap::new()),
+                download_state: Mutex::new(DownloadState::default()),
+                active_downloads: TaskSet::default(),
                 handed_out: Mutex::new(HashSet::new()),
                 version: opts.version,
             }
@@ -510,6 +616,10 @@ impl AppCore {
             for id in report.pending_scans {
                 core.scans.push(id);
             }
+            let core_bg = Arc::clone(&core);
+            let _ = std::thread::Builder::new()
+                .name("splitsound-drag-gc".into())
+                .spawn(move || core_bg.prune_drag_copies());
         } else {
             let core_bg = Arc::clone(&core);
             let _ = std::thread::Builder::new()
@@ -526,6 +636,7 @@ impl AppCore {
                                 core_bg.scans.push(id);
                             }
                             core_bg.library_changed();
+                            core_bg.prune_drag_copies();
                         }
                         Err(e) => log::error!("library: background hydration failed: {e}"),
                     },
@@ -534,15 +645,46 @@ impl AppCore {
         Ok(core)
     }
 
-    /// Cancels background work. Called on exit.
+    /// Cancels background work and waits a moment for it to stop. Called on
+    /// exit. Everything is cancelled before anything is waited for, because
+    /// one job can be waiting for another (a split for a download).
     pub fn shutdown(&self) {
-        self.downloads.shutdown();
-        self.splits.shutdown();
-        self.scans.shutdown();
+        self.shutdown_within(SHUTDOWN_WAIT);
+    }
+
+    fn shutdown_within(&self, wait: Duration) {
+        self.downloads.signal_shutdown();
+        self.splits.signal_shutdown();
+        self.scans.signal_shutdown();
+        self.active_exports.close();
+        let deadline = Instant::now() + wait;
+        self.downloads.shutdown_by(deadline);
+        self.splits.shutdown_by(deadline);
+        self.scans.shutdown_by(deadline);
+        if !self.active_exports.wait_until_idle(deadline) {
+            log::warn!("an export did not stop in time; leaving it behind");
+        }
         if let Ok(engine) = &self.engine {
             engine.unload_models();
         }
         let _ = self.player.unload();
+    }
+
+    /// True while a split is queued or running, or an export is running:
+    /// work the user would lose by quitting.
+    pub fn has_active_work(&self) -> bool {
+        self.splits.is_busy() || self.active_exports.is_busy()
+    }
+
+    /// Whether the app may restart for an update now. `stop_work` means that
+    /// the user agreed to lose the work in progress.
+    pub fn check_restart(&self, stop_work: bool) -> IpcResult<()> {
+        if self.has_active_work() && !stop_work {
+            return Err(IpcError::busy(
+                "A split or an export is still running. Update when it has finished, or cancel it first.",
+            ));
+        }
+        Ok(())
     }
 
     fn engine(&self) -> IpcResult<&dyn Engine> {
@@ -674,24 +816,48 @@ impl AppCore {
         Ok(())
     }
 
-    fn mark_removing(&self, id: &str) -> RemovingGuard<'_> {
-        lock(&self.removing).insert(id.to_string());
-        RemovingGuard {
+    fn mark_removing(&self, id: &str) -> IpcResult<RemovingGuard<'_>> {
+        if !lock(&self.removing).insert(id.to_string()) {
+            return Err(being_removed());
+        }
+        Ok(RemovingGuard {
             set: &self.removing,
             id: id.to_string(),
-        }
+        })
     }
 
     fn remove_session(&self, id: &str) -> IpcResult<()> {
-        let _action = lock(&self.split_actions);
-        let _removing = self.mark_removing(id);
-        self.scans.cancel(id);
-        if let Cancelled::Queued(_) = self.splits.cancel(id) {
-            self.restore_after_cancel(id);
-        }
-        if !self.splits.wait_until_stopped(id, Duration::from_secs(15))
-            || !self.scans.wait_until_stopped(id, Duration::from_secs(15))
+        self.remove_session_within(id, REMOVE_WAIT)
+    }
+
+    /// Removes a session, giving its jobs up to `wait` each to stop.
+    fn remove_session_within(&self, id: &str, wait: Duration) -> IpcResult<()> {
+        // Only marking the session and cancelling its jobs needs
+        // `split_actions`: `start_split` refuses a session that is marked, so
+        // other songs can be split and cancelled during the wait below.
+        let removing = {
+            let _action = lock(&self.split_actions);
+            let removing = self.mark_removing(id)?;
+            self.scans.cancel(id);
+            if let Cancelled::Queued(_) = self.splits.cancel(id) {
+                self.restore_after_cancel(id);
+            }
+            removing
+        };
+        let result = self.remove_cancelled_session(id, wait);
+        drop(removing);
+        if result.is_err()
+            && let Ok(s) = self.library.get(id)
+            && s.analysis == AnalysisStatus::Pending
         {
+            // The song stays, so the scan that was cancelled is still due.
+            self.scans.push(id.to_string());
+        }
+        result
+    }
+
+    fn remove_cancelled_session(&self, id: &str, wait: Duration) -> IpcResult<()> {
+        if !self.splits.wait_until_stopped(id, wait) || !self.scans.wait_until_stopped(id, wait) {
             return Err(IpcError::busy(
                 "This song is still being processed. Try again shortly.",
             ));
@@ -700,14 +866,13 @@ impl AppCore {
         // `playback_load`, `prepare_drag`, `export_stems`) to drop all file
         // handles and memory mappings for this session, and prevent new ones
         // from opening while we unload and remove the folder. Lock order:
-        // `session_lock` -> `drag_state` -> `handed_out` (never takes
+        // `session_lock` -> `handed_out` (never takes
         // `drag_prepare`, and disk cleanup of `drag_dir/<id>` runs unlocked
         // afterwards so a Windows retry never stalls unrelated drags).
         let session_lock = self.session_locks.get(id);
         let _write = write_lock(&session_lock);
         self.player.unload_if(id)?;
         self.library.remove(id)?;
-        lock(&self.drag_state).forget(id);
         self.revoke_drag_paths_for(id);
         drop(_write);
         self.session_locks.forget(id);
@@ -890,7 +1055,7 @@ impl AppCore {
         status: AnalysisStatus,
         result: Option<crate::engine::ScanResult>,
     ) {
-        let r = self.library.update(id, |s, _| {
+        let r = self.library.settle(id, |s, _| {
             s.analysis = status;
             if let Some(r) = result {
                 s.detections = r.detections;
@@ -906,7 +1071,13 @@ impl AppCore {
         let Ok(dir) = self.library.dir(id) else {
             return;
         };
-        if !self.library.contains(id) {
+        // A scan can be queued again while an earlier one is winding down, so
+        // the first to finish settles it.
+        if !self
+            .library
+            .get(id)
+            .is_ok_and(|s| s.analysis == AnalysisStatus::Pending)
+        {
             return;
         }
         let scan = (|| -> IpcResult<Option<crate::engine::ScanResult>> {
@@ -927,15 +1098,26 @@ impl AppCore {
                     {
                         return Ok(None);
                     }
+                    let download = self.begin_download(&ids, cancel);
                     let downloaded = engine.download_models(
                         &ids,
                         false,
                         &mut |p| self.note_download_progress(&p),
-                        cancel,
+                        download.token(),
                     );
-                    self.clear_download_progress(&ids);
+                    drop(download);
                     self.models_changed();
                     if let Err(error) = downloaded {
+                        if cancel.is_cancelled() {
+                            return Err(error.into());
+                        }
+                        if error.is_cancelled() {
+                            // The user doesn't want this download, so don't
+                            // start it again for the next song in the queue.
+                            for waiting in self.scans.take_pending() {
+                                self.set_analysis(&waiting, AnalysisStatus::Unavailable, None);
+                            }
+                        }
                         log::info!("instrument preview models for {id} are unavailable: {error}");
                         return Ok(None);
                     }
@@ -996,12 +1178,16 @@ impl AppCore {
     /* -------------------------------------------------------------- */
 
     fn models_with_progress(&self, mut models: Vec<ModelStatus>) -> Vec<ModelStatus> {
-        let p = lock(&self.download_progress);
+        let downloads = lock(&self.download_state);
         for m in &mut models {
             m.download_progress = if m.installed {
                 None
+            } else if let Some((fraction, _)) = downloads.received.get(&m.id) {
+                Some(*fraction)
+            } else if downloads.requested.contains(&m.id) {
+                Some(0.0)
             } else {
-                p.get(&m.id).map(|v| v.0)
+                None
             };
         }
         models
@@ -1028,6 +1214,9 @@ impl AppCore {
     ) -> IpcResult<()> {
         let _action = lock(&self.split_actions);
         let s = self.library.get(id)?;
+        if lock(&self.removing).contains(id) {
+            return Err(being_removed());
+        }
         // The session status is the source of truth: a finished job may
         // still be winding down in the worker after reporting `ready`.
         if matches!(s.status, SessionStatus::Queued | SessionStatus::Splitting) {
@@ -1075,14 +1264,25 @@ impl AppCore {
     pub fn cancel_split(&self, id: &str) -> IpcResult<()> {
         let _action = lock(&self.split_actions);
         self.library.get(id)?;
-        if let Cancelled::Queued(_) = self.splits.cancel(id) {
-            self.restore_after_cancel(id);
+        match self.splits.cancel(id) {
+            Cancelled::Queued(_) => self.restore_after_cancel(id),
+            Cancelled::Running => {}
+            // `split_actions` is held, so a split about to be pushed can't be
+            // mistaken for one that lost its job. The status is read only now
+            // because the job may have finished a moment ago.
+            Cancelled::Idle => {
+                let s = self.library.get(id)?;
+                if matches!(s.status, SessionStatus::Queued | SessionStatus::Splitting) {
+                    log::warn!("session {id} had a split without a job; resetting it");
+                    self.restore_after_cancel(id);
+                }
+            }
         }
         Ok(())
     }
 
     fn restore_after_cancel(&self, id: &str) {
-        if let Ok((s, _)) = self.library.update(id, |s, prev| {
+        if let Ok((s, _)) = self.library.settle(id, |s, prev| {
             s.status = if s.stems.is_empty() {
                 SessionStatus::Imported
             } else {
@@ -1096,10 +1296,24 @@ impl AppCore {
         }
     }
 
+    /// Reports a failed split. A song that still has the stems of an earlier
+    /// split goes back to `ready` with them.
     fn fail_split(&self, id: &str, message: &str) {
-        if let Ok((s, _)) = self.library.update(id, |s, prev| {
-            s.status = SessionStatus::Failed;
-            s.split = prev.take();
+        let Ok(dir) = self.library.dir(id) else {
+            return;
+        };
+        if let Ok((s, _)) = self.library.settle(id, |s, prev| {
+            let has_stems =
+                !s.stems.is_empty() && s.stems.iter().all(|st| stem_path(&dir, st.id).is_file());
+            if has_stems {
+                s.status = SessionStatus::Ready;
+                s.split = prev.take();
+            } else {
+                s.status = SessionStatus::Failed;
+                s.stems.clear();
+                s.split = None;
+                *prev = None;
+            }
             s.error = Some(message.to_string());
         }) {
             self.session_changed(&s);
@@ -1109,6 +1323,7 @@ impl AppCore {
 
     fn run_split(&self, job: SplitJob, cancel: &CancelToken) {
         let id = job.session_id.clone();
+        let _awake = KeepAwake::start();
         let result = self.split_inner(&job, cancel);
         if let Ok(dir) = self.library.dir(&id) {
             let _ = fs::remove_dir_all(dir.join("stems.partial"));
@@ -1142,7 +1357,6 @@ impl AppCore {
             return Err(terms_required(&restricted));
         }
 
-        let mut rep = Reporter::new(self, id);
         let pre = u32::from(!missing.is_empty());
         let engine_steps = plan.step_count.max(1);
         let total_steps = pre + engine_steps + 1;
@@ -1154,6 +1368,7 @@ impl AppCore {
             (t / (t + plan.estimated_sec.max(1.0))).clamp(0.05, 0.8)
         };
         let write_start = 0.98;
+        let mut rep = Reporter::new(self, id, dl_share, plan.estimated_sec);
 
         // 1. Missing models.
         if !missing.is_empty() {
@@ -1171,6 +1386,7 @@ impl AppCore {
                 .map(|m| (m.id.as_str(), m.name.as_str()))
                 .collect();
             let mut got: HashMap<String, u64> = HashMap::new();
+            let download = self.begin_download(&ids, cancel);
             let res = engine.download_models(
                 &ids,
                 job.accept_restricted,
@@ -1189,9 +1405,9 @@ impl AppCore {
                         false,
                     );
                 },
-                cancel,
+                download.token(),
             );
-            self.clear_download_progress(&ids);
+            drop(download);
             self.models_changed();
             res?;
             self.rescan_unavailable();
@@ -1257,7 +1473,7 @@ impl AppCore {
         // Serialize against in-flight stem readers (`get_peaks`, `prepare_drag`,
         // `export_stems`, `playback_load`) and synchronously drop any existing
         // stem mappings from the player before renaming `stems/`. Lock order:
-        // `session_lock` -> `drag_state` -> `handed_out` (never takes
+        // `session_lock` -> `handed_out` (never takes
         // `drag_prepare`, so unrelated sessions can drag concurrently).
         let session = {
             let session_lock = self.session_locks.get(id);
@@ -1356,13 +1572,11 @@ impl AppCore {
                     return Err(e);
                 }
             };
-            // Only after commit succeeds: advance the drag generation and
-            // revoke prior-generation authorization while still holding
-            // `session_lock`. Prior generation files stay on disk until they
-            // age past `DRAG_STALE_AFTER` (or app restart) so DAWs referencing
-            // recently dragged stems by path are not broken and commit never
-            // stalls on a Windows file lock.
-            lock(&self.drag_state).bump(id);
+            // Only after commit succeeds: revoke prior-generation drag copies
+            // while still holding `session_lock`. The files stay on disk
+            // until they age past `DRAG_STALE_AFTER` so DAWs referencing
+            // dragged stems by path are not broken and commit never stalls on
+            // a Windows file lock.
             self.revoke_drag_paths_for(id);
             self.player.reattach(&session, &dir);
             session
@@ -1435,15 +1649,61 @@ impl AppCore {
         Ok(out)
     }
 
-    pub fn export_stems(&self, id: &str, options: ExportOptions) -> IpcResult<ExportResult> {
+    /// True for the default export folder and nothing else, however the path
+    /// is spelled. It is the one folder that can be exported to without having
+    /// been picked, because it was chosen by the app and not by the webview.
+    pub fn is_default_export_dir(&self, path: &Path) -> bool {
+        let Some(default) = &self.default_export_dir else {
+            return false;
+        };
+        path == default
+            || matches!(
+                (dunce_canonicalize(path), dunce_canonicalize(default)),
+                (Ok(a), Ok(b)) if a == b
+            )
+    }
+
+    /// Creates the default export folder if `path` is that folder and it is
+    /// missing. Returns whether it did.
+    fn create_default_export_dir(&self, path: &Path) -> IpcResult<bool> {
+        if path.exists() || !self.is_default_export_dir(path) {
+            return Ok(false);
+        }
+        fs::create_dir(path).map_err(|e| IpcError::io("create the export folder", &e))?;
+        Ok(true)
+    }
+
+    /// Cancels the running export and any that wait for it.
+    /// Registers an export, so that `cancel_export` reaches it from now on.
+    /// Hold on to the result until the export has ended.
+    pub fn begin_export(&self) -> Task<'_> {
+        self.active_exports.enter(&CancelToken::new())
+    }
+
+    pub fn cancel_export(&self) {
+        self.active_exports.cancel_all();
+    }
+
+    /// Writes stems, and optionally a mixdown, to a folder. If that fails or
+    /// is cancelled, nothing the export made is left behind.
+    pub fn export_stems(
+        &self,
+        id: &str,
+        options: ExportOptions,
+        cancel: &CancelToken,
+    ) -> IpcResult<ExportResult> {
         let engine = self.engine()?;
+        // Lock order: `exports` -> `session_lock`.
         let _export = lock(&self.exports);
         let session_lock = self.session_locks.get(id);
         let _read = read_lock(&session_lock);
         let s = self.library.get(id)?;
         let stems = Self::checked_stems(&s, &options.stem_ids)?;
-        if stems.is_empty() {
+        if stems.is_empty() && !options.include_mixdown {
             return Err(IpcError::internal("Choose at least one stem to export."));
+        }
+        if cancel.is_cancelled() {
+            return Err(IpcError::cancelled());
         }
         let d = &options.destination_dir;
         if d.is_empty() || d.contains('\0') || !Path::new(d).is_absolute() {
@@ -1452,52 +1712,21 @@ impl AppCore {
                 "That folder doesn't exist.",
             ));
         }
+        let created = self.create_default_export_dir(Path::new(d))?;
         let dest = dunce_canonicalize(Path::new(d))
             .ok()
             .filter(|p| p.is_dir())
             .ok_or_else(|| IpcError::new(ErrorCode::FileNotFound, "That folder doesn't exist."))?;
-        let dir = self.library.dir(id)?;
-        let title = sanitize_file_stem(&s.track.title);
-        let ext = options.format.extension();
-        let mut taken: Vec<PathBuf> = Vec::new();
-        let mut items = Vec::new();
-        for st in &stems {
-            let p = unique_path(
-                &dest,
-                &format!("{title} ({})", st.display_name()),
-                ext,
-                &taken,
-            )
-            .map_err(|e| IpcError::io("choose an export file name", &e))?;
-            taken.push(p.clone());
-            items.push(ExportItem {
-                sources: vec![(stem_path(&dir, *st), 1.0)],
-                dest: p,
-            });
-        }
-        if options.include_mixdown {
-            let (gains, master) = self
-                .player
-                .mixdown_gains(id)
-                .unwrap_or_else(|| (stems.iter().map(|s| (*s, 1.0)).collect(), 1.0));
-            let sources = stems
-                .iter()
-                .map(|st| {
-                    let g = gains.iter().find(|(s, _)| s == st).map_or(1.0, |(_, g)| *g);
-                    (stem_path(&dir, *st), g * master)
-                })
-                .collect();
-            let p = unique_path(&dest, &format!("{title} (Mix)"), ext, &taken)
-                .map_err(|e| IpcError::io("choose an export file name", &e))?;
-            items.push(ExportItem { sources, dest: p });
-        }
-        let files = engine.export(
-            &ExportJob {
-                format: options.format,
-                items,
-            },
-            &CancelToken::new(),
-        )?;
+        let files = match self.export_files(engine, &s, &stems, &options, &dest, cancel) {
+            Ok(files) => files,
+            Err(e) => {
+                if created {
+                    // Fails, as it should, if something else is in there by now.
+                    let _ = fs::remove_dir(&dest);
+                }
+                return Err(e);
+            }
+        };
         self.remember(&dest);
         for f in &files {
             self.remember(f);
@@ -1513,6 +1742,73 @@ impl AppCore {
             destination_dir: dest_s,
             files: files.iter().map(|f| path_string(f)).collect(),
         })
+    }
+
+    /// Picks free names in `dest` and has the engine write the files.
+    fn export_files(
+        &self,
+        engine: &dyn Engine,
+        s: &Session,
+        stems: &[StemId],
+        options: &ExportOptions,
+        dest: &Path,
+        cancel: &CancelToken,
+    ) -> IpcResult<Vec<PathBuf>> {
+        let id = s.id.as_str();
+        let dir = self.library.dir(id)?;
+        let title = sanitize_file_stem(&s.track.title);
+        let ext = options.format.extension();
+        let mut taken: Vec<PathBuf> = Vec::new();
+        let mut items = Vec::new();
+        for st in stems {
+            let p = unique_path(
+                dest,
+                &format!("{title} ({})", st.display_name()),
+                ext,
+                &taken,
+            )
+            .map_err(|e| IpcError::io("choose an export file name", &e))?;
+            taken.push(p.clone());
+            items.push(ExportItem {
+                sources: vec![(stem_path(&dir, *st), 1.0)],
+                dest: p,
+            });
+        }
+        if options.include_mixdown {
+            // Without a selection, the mixdown is the whole song as heard.
+            let mixed: Vec<StemId> = if stems.is_empty() {
+                s.stems.iter().map(|st| st.id).collect()
+            } else {
+                stems.to_vec()
+            };
+            let (gains, master) = self
+                .player
+                .mixdown_gains(id)
+                .unwrap_or_else(|| (mixed.iter().map(|s| (*s, 1.0)).collect(), 1.0));
+            let sources = mixed
+                .iter()
+                .map(|st| {
+                    let g = gains.iter().find(|(s, _)| s == st).map_or(1.0, |(_, g)| *g);
+                    (stem_path(&dir, *st), g * master)
+                })
+                .collect();
+            let p = unique_path(dest, &format!("{title} (Mix)"), ext, &taken)
+                .map_err(|e| IpcError::io("choose an export file name", &e))?;
+            items.push(ExportItem { sources, dest: p });
+        }
+        let files = engine.export(
+            &ExportJob {
+                format: options.format,
+                items,
+            },
+            cancel,
+        )?;
+        if cancel.is_cancelled() {
+            // Cancelled just as the last file was finished.
+            discard_exported(&files);
+            return Err(IpcError::cancelled());
+        }
+        Ok(files)
     }
 
     /// Revokes `handed_out` authorization for all drag paths under session `id`
@@ -1539,61 +1835,83 @@ impl AppCore {
         }
     }
 
-    /// Prunes other sessions' drag-out subdirectories whose directory and file
-    /// modification times are older than [`DRAG_STALE_AFTER`]. Caller must hold
-    /// `self.drag_prepare`.
-    fn prune_stale_drag_dirs(&self, keep_id: &str, now: SystemTime) {
-        let Ok(rd) = fs::read_dir(&self.paths.drag_dir) else {
+    /// Deletes the subdirectories of `dir` that were last used more than
+    /// [`DRAG_STALE_AFTER`] ago, except `keep`. Never touches files or
+    /// symlinks. Caller must hold `self.drag_prepare`.
+    fn prune_stale_drag_dirs(&self, dir: &Path, keep: &str, now: SystemTime) {
+        let Ok(rd) = fs::read_dir(dir) else {
             return;
         };
-        let keep = std::ffi::OsStr::new(keep_id);
         for entry in rd.flatten() {
-            if entry.file_name().as_os_str() == keep {
-                continue;
-            }
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if !ft.is_dir() {
-                continue;
-            }
-            let path = entry.path();
-            if !is_dir_tree_stale(&path, now, DRAG_STALE_AFTER) {
-                continue;
-            }
-            let canon = dunce_canonicalize(&path).ok();
-            // Never retry here: if a DAW holds an open handle on Windows, skip
-            // it immediately instead of blocking `drag_prepare` for a second.
-            if fs::remove_dir_all(&path).is_ok() || !path.exists() {
-                lock(&self.handed_out).retain(|p| {
-                    !p.starts_with(&path) && canon.as_ref().is_none_or(|c| !p.starts_with(c))
-                });
-            } else {
-                let candidates: Vec<PathBuf> = {
-                    let handed = lock(&self.handed_out);
-                    handed
-                        .iter()
-                        .filter(|p| {
-                            p.starts_with(&path) || canon.as_ref().is_some_and(|c| p.starts_with(c))
-                        })
-                        .cloned()
-                        .collect()
-                };
-                let missing: Vec<PathBuf> =
-                    candidates.into_iter().filter(|p| !p.exists()).collect();
-                if !missing.is_empty() {
-                    let mut handed = lock(&self.handed_out);
-                    for p in &missing {
-                        handed.remove(p);
-                    }
-                }
+            if entry.file_name().as_os_str() != keep
+                && entry.file_type().is_ok_and(|t| t.is_dir())
+                && is_dir_tree_stale(&entry.path(), now, DRAG_STALE_AFTER)
+            {
+                self.delete_drag_dir(&entry.path());
             }
         }
     }
 
+    /// Deletes a folder of drag copies and forgets the paths in it that are
+    /// gone. Caller must hold `self.drag_prepare`.
+    fn delete_drag_dir(&self, path: &Path) {
+        let canon = dunce_canonicalize(path).ok();
+        // Never retry here: if a DAW holds an open handle on Windows, skip
+        // it immediately instead of blocking `drag_prepare` for a second.
+        let _ = fs::remove_dir_all(path);
+        let candidates: Vec<PathBuf> = {
+            let handed = lock(&self.handed_out);
+            handed
+                .iter()
+                .filter(|p| p.starts_with(path) || canon.as_ref().is_some_and(|c| p.starts_with(c)))
+                .cloned()
+                .collect()
+        };
+        let missing: Vec<PathBuf> = candidates.into_iter().filter(|p| !p.exists()).collect();
+        if !missing.is_empty() {
+            let mut handed = lock(&self.handed_out);
+            for p in &missing {
+                handed.remove(p);
+            }
+        }
+    }
+
+    /// Deletes drag copies of songs that no longer exist, and those not
+    /// dragged for [`DRAG_STALE_AFTER`]. Runs once at start, in the
+    /// background, after the library has been loaded.
+    fn prune_drag_copies(&self) {
+        let now = SystemTime::now();
+        let old = self.paths.old_drag_dir();
+        for root in [&self.paths.drag_dir, &old] {
+            let Ok(rd) = fs::read_dir(root) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                // Taken for one song at a time, so a drag never waits long.
+                let _prepare = lock(&self.drag_prepare);
+                // The folder counts too: a song that couldn't be read this
+                // time may be fine the next.
+                let gone = util::is_valid_session_id(&name)
+                    && !self.library.contains(&name)
+                    && !self.paths.library_dir.join(&name).exists();
+                if gone || is_dir_tree_stale(&entry.path(), now, DRAG_STALE_AFTER) {
+                    self.delete_drag_dir(&entry.path());
+                } else {
+                    self.prune_stale_drag_dirs(&entry.path(), "", now);
+                }
+            }
+        }
+        // Only succeeds once it is empty.
+        let _ = fs::remove_dir(&old);
+    }
+
     /// Makes "Song title (Vocals).wav" copies in the drag folder.
     pub fn prepare_drag(&self, id: &str, stem_ids: &[StemId]) -> IpcResult<Vec<String>> {
-        // Lock order: `session_lock` -> `drag_prepare` -> `drag_state` -> `handed_out`.
+        // Lock order: `session_lock` -> `drag_prepare` -> `handed_out`.
         // Taking `session_lock` before `drag_prepare` ensures a drag waiting on
         // this session's re-split does not block drags for unrelated sessions.
         let session_lock = self.session_locks.get(id);
@@ -1605,36 +1923,13 @@ impl AppCore {
         fs::create_dir_all(&self.paths.drag_dir)
             .map_err(|e| IpcError::io("prepare the files", &e))?;
         let now = SystemTime::now();
-        self.prune_stale_drag_dirs(id, now);
+        self.prune_stale_drag_dirs(&self.paths.drag_dir, id, now);
         let session_drag = self.paths.drag_dir.join(id);
-        let gen_name = lock(&self.drag_state).generation_dir_name(id);
+        let gen_name = drag_generation(&s);
         let drag = session_drag.join(&gen_name);
         fs::create_dir_all(&drag).map_err(|e| IpcError::io("prepare the files", &e))?;
-        // Age-prune older split-generation folders only once past
-        // `DRAG_STALE_AFTER` so DAWs still referencing recently dragged stems
-        // keep working across re-splits. Never retries, never touches files or
-        // symlinks.
-        if let Ok(rd) = fs::read_dir(&session_drag) {
-            let keep = std::ffi::OsStr::new(&gen_name);
-            for entry in rd.flatten() {
-                if entry.file_name().as_os_str() == keep {
-                    continue;
-                }
-                if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                    let old_gen = entry.path();
-                    if !is_dir_tree_stale(&old_gen, now, DRAG_STALE_AFTER) {
-                        continue;
-                    }
-                    let canon = dunce_canonicalize(&old_gen).ok();
-                    if fs::remove_dir_all(&old_gen).is_ok() || !old_gen.exists() {
-                        lock(&self.handed_out).retain(|p| {
-                            !p.starts_with(&old_gen)
-                                && canon.as_ref().is_none_or(|c| !p.starts_with(c))
-                        });
-                    }
-                }
-            }
-        }
+        // Copies of earlier splits, once nobody has used them for a while.
+        self.prune_stale_drag_dirs(&session_drag, &gen_name, now);
         let title = sanitize_file_stem(&s.track.title);
         let mut out = Vec::with_capacity(stems.len());
         for st in &stems {
@@ -1738,7 +2033,7 @@ impl AppCore {
             0.0
         };
         let emit = {
-            let mut map = lock(&self.download_progress);
+            let map = &mut lock(&self.download_state).received;
             let now = Instant::now();
             let due = map
                 .get(&p.model_id)
@@ -1757,25 +2052,50 @@ impl AppCore {
         }
     }
 
-    fn clear_download_progress(&self, ids: &[String]) {
-        let mut map = lock(&self.download_progress);
+    /// Reports `ids` as downloading until [`AppCore::forget_downloads`].
+    fn note_requested_downloads(&self, ids: &[String]) {
+        lock(&self.download_state).requested.extend_from_slice(ids);
+    }
+
+    /// Ends one request for `ids`. A model that another request still waits
+    /// for keeps being reported as downloading.
+    fn forget_downloads(&self, ids: &[String]) {
+        let mut state = lock(&self.download_state);
         for id in ids {
-            map.remove(id);
+            if let Some(i) = state.requested.iter().position(|r| r == id) {
+                state.requested.remove(i);
+            }
+            if !state.requested.contains(id) {
+                state.received.remove(id);
+            }
+        }
+    }
+
+    /// Registers a download of `ids` that `job` is about to make.
+    fn begin_download<'a>(&'a self, ids: &'a [String], job: &CancelToken) -> ModelDownload<'a> {
+        self.note_requested_downloads(ids);
+        ModelDownload {
+            core: self,
+            ids,
+            task: self.active_downloads.enter(job),
         }
     }
 
     fn run_download(&self, job: DownloadJob, token: &CancelToken) {
+        let download = self.begin_download(&job.ids, token);
+        // The entry made when the job was queued has been taken over.
+        self.forget_downloads(&job.ids);
         let res = self.engine().and_then(|engine| {
             engine
                 .download_models(
                     &job.ids,
                     job.accept_restricted,
                     &mut |p| self.note_download_progress(&p),
-                    token,
+                    download.token(),
                 )
                 .map_err(IpcError::from)
         });
-        self.clear_download_progress(&job.ids);
+        drop(download);
         match res {
             Ok(()) => self.rescan_unavailable(),
             Err(e) if e.code == ErrorCode::Cancelled => {
@@ -1810,25 +2130,38 @@ impl AppCore {
         if unique_ids.is_empty() {
             return Ok(());
         }
-        self.downloads
-            .try_push(
-                DownloadJob {
-                    key: util::new_session_id(),
-                    ids: unique_ids,
-                    accept_restricted,
-                },
-                MAX_QUEUED_DOWNLOADS,
-            )
-            .map_err(|_| {
-                IpcError::busy(
-                    "Too many model downloads are already queued. Wait for them to finish.",
-                )
-            })?;
+        // Noted before the job is queued: it may end before `try_push` returns.
+        self.note_requested_downloads(&unique_ids);
+        let queued = self.downloads.try_push(
+            DownloadJob {
+                key: util::new_session_id(),
+                ids: unique_ids,
+                accept_restricted,
+            },
+            MAX_QUEUED_DOWNLOADS,
+        );
+        if let Err(job) = queued {
+            self.forget_downloads(&job.ids);
+            return Err(IpcError::busy(
+                "Too many model downloads are already queued. Wait for them to finish.",
+            ));
+        }
+        self.models_changed();
         Ok(())
     }
 
+    /// Cancels every model download: queued and running requests, and those
+    /// made by a scan (which becomes `unavailable`) or a split (which is
+    /// cancelled).
     pub fn cancel_model_downloads(&self) {
-        self.downloads.cancel_all();
+        let dropped = self.downloads.cancel_all();
+        self.active_downloads.cancel_all();
+        for job in &dropped {
+            self.forget_downloads(&job.ids);
+        }
+        if !dropped.is_empty() {
+            self.models_changed();
+        }
     }
 
     pub fn remove_model(&self, id: &str) -> IpcResult<()> {
@@ -1837,18 +2170,43 @@ impl AppCore {
         Ok(())
     }
 
-    pub fn import_model_files(&self, paths: &[String]) -> IpcResult<Vec<String>> {
+    /// Installs every file it can before reporting that one failed.
+    pub fn import_model_files(
+        &self,
+        paths: &[String],
+        accept_restricted: bool,
+    ) -> IpcResult<Vec<String>> {
         let engine = self.engine()?;
-        let files = paths
-            .iter()
-            .map(|p| validate_input_file(p, MAX_MODEL_FILE_BYTES))
-            .collect::<IpcResult<Vec<_>>>()?;
-        let ids = engine.import_model_files(&files)?;
+        let mut ids: Vec<String> = Vec::new();
+        let mut failure: Option<IpcError> = None;
+        for path in paths {
+            let imported = validate_input_file(path, MAX_MODEL_FILE_BYTES)
+                .and_then(|file| Ok(engine.import_model_file(&file, accept_restricted)?));
+            match imported {
+                Ok(Some(id)) => {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    log::warn!("couldn't import a model file: {e}");
+                    // Missing consent comes first, because the user can give
+                    // it; importing again then brings up any other error.
+                    if failure.is_none() || e.code == ErrorCode::TermsRequired {
+                        failure = Some(e);
+                    }
+                }
+            }
+        }
         if !ids.is_empty() {
             self.models_changed();
             self.rescan_unavailable();
         }
-        Ok(ids)
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(ids),
+        }
     }
 
     /* -------------------------------------------------------------- */
@@ -1886,6 +2244,7 @@ impl AppCore {
             cpu_threads: hw.cpu_threads,
             models_dir: path_string(&self.paths.models_dir),
             library_dir: path_string(&self.paths.library_dir),
+            default_export_dir: self.default_export_dir.as_deref().map(path_string),
             library_bytes: self.library.total_bytes(),
         }
     }
@@ -2101,6 +2460,10 @@ fn is_dir_tree_stale(dir: &Path, now: SystemTime, max_age: Duration) -> bool {
 }
 
 #[cfg(test)]
+#[path = "app_job_tests.rs"]
+mod job_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::audio::output::{AudioBackend, NoDeviceBackend};
@@ -2130,6 +2493,7 @@ mod tests {
                 engine: Ok(engine),
                 events: Arc::new(RecordingSink::default()),
                 audio: Arc::new(|| Box::new(NoDeviceBackend) as Box<dyn AudioBackend>),
+                default_export_dir: None,
                 version: "0.0.0-test".into(),
             })
             .unwrap();
@@ -2195,7 +2559,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn set_path_mtime(path: &Path, time: SystemTime) {
+    pub(super) fn set_path_mtime(path: &Path, time: SystemTime) {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
         let dur = time
@@ -2219,7 +2583,7 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn set_path_mtime(path: &Path, time: SystemTime) {
+    pub(super) fn set_path_mtime(path: &Path, time: SystemTime) {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;

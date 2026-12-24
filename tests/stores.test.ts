@@ -12,6 +12,7 @@ import {
   resetStartupUpdateCheckForTesting,
   retryInstrumentScan,
   runStartupUpdateCheck,
+  startInstallUpdate,
 } from "../src/stores/index";
 import { libraryStore } from "../src/stores/libraryStore";
 import {
@@ -258,6 +259,10 @@ describe("application stores", () => {
       if (txt) seenNotices.push(txt);
     });
     firstNotice?.onAction?.();
+    // A song in the library is being split, so the restart has to be confirmed first.
+    expect(uiStore.getState().panel.type).toBe("confirm-update");
+    expect(seenNotices).toEqual([]);
+    void startInstallUpdate(true);
     await new Promise((r) => setTimeout(r, 80));
     unsubUi();
     expect(seenNotices).toContain("Downloading the update, 40 %");

@@ -35,6 +35,8 @@ export function TapeLabel({
     return <span className={classes}>{name}</span>;
   }
 
+  // Dragging needs a pointer, so the label is not a control for the keyboard or a screen
+  // reader. "Export" does the same job there.
   const handleDragStart = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     onStartDragOut?.();
@@ -45,9 +47,6 @@ export function TapeLabel({
       <div
         className={classes}
         draggable
-        tabIndex={0}
-        role="button"
-        aria-label={`${name}. Drag into your DAW or a folder`}
         onDragStart={handleDragStart}
         {...tip("Drag into a DAW or folder", {
           detail: "Copies this stem as a WAV file.",

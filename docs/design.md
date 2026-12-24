@@ -81,7 +81,7 @@ Minimum window 980 x 640.
 +--------------------------------------------------------------------------+
 | Split/Sound            Song title  Artist              Library  Settings |
 +----------------------+---------------------------------------------------+
-| 6 stems, split in 48s| 0:00    0:30    1:00    1:30    2:00    2:30      |
+| 6 stems [Split again]| 0:00    0:30    1:00    1:30    2:00    2:30      |
 +----------------------+---------------------------------------------------+
 | [Vocals/]          | |  ~~~~ waveform in the stem's colour ~~~~          |
 | Singing, choir     | |                                                   |
@@ -91,7 +91,7 @@ Minimum window 980 x 640.
 +----------------------+---------------------------------------------------+
 | [Piano/] None heard in this song   (collapsed, 40px)                     |
 +----------------------+---------------------------------------------------+
-| [>]  1:24.3 / 3:51   [Loop] [Hear original]      Master --o-- [Export stems] |
+| [>]  1:24.3 / 3:51   [Loop] [Hear original]      Master --o-- [Export]       |
 +--------------------------------------------------------------------------+
 ```
 
@@ -111,6 +111,8 @@ off-white waveform arriving from the left, meeting a 45-degree cut, and
 leaving as six thinner coloured waveforms stacked in lanes. It is static.
 When a file is dragged over the window the cut line turns `--lamp`, the well
 gets a 2px `--lamp` inner border, and the headline reads "Drop it here".
+While a song is open there is no such well, so the whole window dims, gets the
+same border and says "Drop to add to your library".
 
 Below, on the plate: the library. A plain list, one row per song: artwork
 (40px square, 2px radius; when there is none, a square in `--plate-lo`),
@@ -128,6 +130,22 @@ There is no onboarding beyond that.
 
 When a newer version exists, a notice stays at the bottom of the window:
 "SplitSound 26.48.0 is available." with "Update and restart" and "Later".
+Other notices take its place for a while, and then it comes back until one of
+the two is chosen. If a song is being split or waits its turn, or an export is
+running, "Update and restart" asks first, because restarting stops that work.
+
+### Notices
+
+One line on `--plate-lo` at the bottom of the window with a `--lamp` or
+`--mute` edge on the left, above any open panel, so that a message about the
+panel can be read and dismissed. With a song open it stays right of the strip.
+A notice about something that went wrong gives the reason, and names the song
+or file if it isn't the one on screen.
+
+While songs are being added a second line above it names the current file:
+"Adding Song.flac, 1 of 3". The first song opens as soon as it is in, unless
+another one was opened in the meantime. A song that finishes splitting out of
+sight says "Velvet Static is split." with the action "Open".
 
 ### Song, before splitting
 
@@ -154,6 +172,19 @@ Strip, top to bottom:
    download".
 4. The primary button: "Split song".
 
+### Splitting a finished song again
+
+"Split again" in the strip head of the stems view opens the same choices,
+set to the ones the song was split with. The strip head reads "Split again
+with other settings". Above the primary button, now "Split again", one line:
+"Your current stems are kept until the new split is finished." Below it a
+plain key, "Back to stems". "Export" is hidden meanwhile, so that there
+is one bright key.
+
+Cancelling the new split goes back to the stems. If it fails, the stems are
+shown with a notice that says the earlier ones were kept and why. The reveal
+only plays for new stems.
+
 ### Asking before a restricted model
 
 Guitar and piano need a model that is not open source. When the chosen split
@@ -164,11 +195,15 @@ terms, verbatim, then its size. Actions, from the right: the primary button
 "Download from Meta and split", then "Split without guitar and piano", then
 "Cancel". The app never describes this model as open source.
 
+Adding the file of that model by hand asks the same: "The guitar and piano
+model has its own terms", with "Accept and add the files" and "Cancel".
+
 ### Splitting
 
 Strip: the current step in 19px ("Separating drums"), "Step 2 of 5", a 3px
 progress bar in `--lamp` on a `--well-deep` slot, the time left ("About a
-minute left"), and a plain key: "Cancel".
+minute left"), and a plain key: "Cancel". Stopping can take a moment, and the
+key reads "Cancelling" until it is done.
 
 Well: the original waveform with the cut, a 45-degree `--lamp` line the full
 height of the lane, at the position that matches overall progress. Ahead of
@@ -207,37 +242,64 @@ lane.
 
 Dragging a tape label out of the window drags that stem's audio file, so it
 can be dropped into a DAW or a folder. The label lifts slightly (2px up) on
-hover to hint at it; the tooltip says "Drag into your DAW or a folder".
+hover to hint at it; the tooltip says "Drag into a DAW or folder". Dragging
+needs a mouse, so the label takes no keyboard focus: "Export" is the way
+to the same files from the keyboard.
 
 Dragging a label out carries a picture of that strip of tape with it.
 
 Dragging along the ruler marks a section to loop: a `--lamp` bar along the
 bottom of the ruler and a faint wash down the lanes. Its edges can be
-dragged. A click without a drag just moves the playhead.
+dragged, or moved with the arrow keys. Double-clicking the section, or Delete on
+an edge, clears it. A click without a drag just moves the playhead. Past the end
+of the section, playback carries on to the end of the song. Marking or moving a
+section so that it ends before the playhead brings the playhead back to the
+start of the section.
 
 Transport, left to right: Play/Pause (58 x 42 raised key, solid glyph), the
 time (27px, 88% width, tabular) with the total after it in `--ink-3`, "Loop"
 (latching; with no section marked it loops the whole song), "Hear original"
 (latching; while lit you hear the untouched song), then on the right the
-master fader and the primary button "Export stems".
+master fader and the primary button "Export".
 
 ### Export
 
 A panel (4px radius, `--plate` with a 1px `--well-deep` outline, over a
-dimmed window). Title "Export stems". A checklist of the stems as tape
-strips with checkboxes (absent stems unchecked); a format menu (WAV 24-bit,
-WAV 16-bit, WAV 32-bit float, FLAC, MP3); a checkbox "Also export one file
-with these stems mixed at the current levels"; the destination folder with a
-"Change" key; and the buttons "Cancel" and "Export 5 files" (the number
-follows the selection). Afterwards a notice at the bottom of the window:
-"Exported 5 files" with the action "Show in folder".
+dimmed window). Title "Export". Two keys side by side choose what to export:
+
+- "What you hear": one file with the mutes, solos and levels of the mixer, so
+  muting the vocals gives an instrumental. The stems are listed as tape strips.
+  One that is left out is dimmed and says why ("Muted", "Not soloed"), and one
+  whose fader was moved shows its level. The button reads "Export the mix".
+- "Separate stems": a checklist of the stems as tape strips with checkboxes
+  (absent stems unchecked), and a checkbox "Also export one file with these
+  stems mixed at the current levels". The button reads "Export 5 files" (the
+  number follows the selection).
+
+The panel starts on "What you hear" when a stem was muted, soloed or had its
+fader moved, and on "Separate stems" otherwise. Below come a format menu (WAV
+24-bit, WAV 16-bit, WAV 32-bit float, FLAC, MP3), the destination folder with a
+"Change" key, and "Cancel". Afterwards a notice at the bottom of the window:
+"Exported 5 files" with the action "Show in folder", which selects the first
+of them.
+
+- If every stem is silent, or the master level is all the way down, there is no
+  mix to export, and the panel says so. Any other master level than 0 dB gets a
+  line of its own, because it applies too.
+- The folder starts as the last one used, or else SplitSound's folder in the
+  user's music folder. If there is neither, the field says "No folder chosen",
+  the key says "Choose a folder", and nothing can be exported until one is.
+- If a chosen stem is louder than the format can hold, one line says which, and
+  that WAV 32-bit float keeps it.
+- While it runs, "Cancel" and Escape stop the export and a click beside the
+  panel does nothing. The notice then reads "Export cancelled."
 
 ### Settings
 
 Same panel style, sections separated by hairlines:
 
 - Splitting: default quality; "Use the graphics processor" (Automatic / Never / Always); processor threads.
-- Models: each model with its name, one line such as "40 MB, from GitHub, MIT licence", what it is for, and "Download" or "Remove". A restricted model also shows its terms, and its "Download" opens the consent panel. Below the list, "Add model files" installs files fetched by hand.
+- Models: each model with its name, one line such as "40 MB, from GitHub, MIT licence", what it is for, and "Download" or "Remove". A restricted model also shows its terms, and its "Download" opens the consent panel. A download shows its progress, or "Waiting" while others come first, with "Cancel". Below the list, "Add model files" installs files fetched by hand.
 - Library: where it is, how much space it uses, "Clear library".
 - Updates: the version, "Check for updates", "Check automatically".
 - About: one line, "SplitSound never uploads your music. Everything happens on this computer.", and a link to the licences.
@@ -245,18 +307,24 @@ Same panel style, sections separated by hairlines:
 ## Words
 
 Plain verbs, sentence case, no exclamation marks, no "please", no "oops".
-An action keeps its name all the way through: the button says "Export
-stems", the panel is titled "Export stems", the notice says "Exported".
+An action keeps its name all the way through: the button says "Export",
+the panel is titled "Export", the notice says "Exported".
 
 | Situation | Text |
 | --- | --- |
 | Unsupported file | "SplitSound can't read this file. It opens MP3, WAV, FLAC, Opus, OGG, M4A and AIFF." |
 | Damaged file | "This file is damaged or incomplete, so it couldn't be opened." |
-| Model download failed | "The model couldn't be downloaded. Check your connection and try again." |
+| Model download failed, offline | "The model couldn't be downloaded. Check your connection and try again." |
+| Model download failed, reason not known | "The model couldn't be downloaded. Try again." |
+| Disk full | "There isn't enough free disk space. Free some up and try again." |
 | Not enough memory | "This song needs more memory than is free right now. Close other apps and try again." |
 | No audio device | "No audio output was found, so nothing can be played. Splitting and exporting still work." |
 | Split cancelled | "Split cancelled." |
+| Export cancelled | "Export cancelled." |
 | Confirm remove | "Remove this song and its stems from the library? The original file is not touched." |
+
+When the engine has something more specific to say, its own message is shown
+instead of these. Only a real network failure may blame the connection.
 
 Stem names: Vocals, Drums, Bass, Guitar, Piano, Everything else, Backing track.
 
@@ -274,7 +342,11 @@ Honour `prefers-reduced-motion`.
 - Space plays and pauses. Left and right arrows move 5 seconds. Home returns
   to the start. 1 to 6 solo the lane with that number; Shift with the number
   mutes it. Ctrl/Cmd+O chooses a file, Ctrl/Cmd+E opens export, Ctrl/Cmd+,
-  opens settings, Escape closes a panel.
+  opens settings, Escape closes a panel. The keys without Ctrl/Cmd do nothing
+  while Ctrl, Cmd or Alt is held.
+- Space presses the focused button only if the keyboard moved the focus there.
+  After a mouse click it goes on playing and pausing.
+- A group of choices is one stop for Tab; the arrow keys choose within it.
 - Faders are real sliders (arrow keys step 0.5 dB, double-click returns to 0).
 - Keys that latch expose their pressed state; the S and M keys are named in
   full for screen readers ("Solo vocals", "Mute vocals").

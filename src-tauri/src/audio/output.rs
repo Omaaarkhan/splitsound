@@ -13,7 +13,7 @@
 //! no locks, no allocation, no I/O.
 
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -25,8 +25,8 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::util::lock;
 
-/// Ring capacity in stereo frames (85 ms at 192 kHz; the mixer keeps it
-/// filled to about 50 ms).
+/// Ring capacity in stereo frames (85 ms at 192 kHz). The mixer keeps only as
+/// much of it filled as the device needs.
 pub const RING_FRAMES: usize = 16_384;
 
 /// How often the device thread checks for a changed default device.
@@ -43,11 +43,20 @@ pub struct StreamFlags {
     pub rerouted: AtomicBool,
 }
 
+/// What the callback tells the mixer about the device.
+#[derive(Default)]
+pub struct DeviceCounters {
+    /// Stereo frames the callback has taken out of the ring so far.
+    pub played: AtomicU64,
+    /// Most frames the device has asked for in one callback; 0 before the
+    /// first one.
+    pub largest_callback: AtomicU32,
+}
+
 /// What a backend gets to feed a device.
 pub struct Feed {
     pub consumer: Consumer<f32>,
-    /// Stereo frames the callback has taken out of the ring so far.
-    pub played: Arc<AtomicU64>,
+    pub counters: Arc<DeviceCounters>,
     pub flags: Arc<StreamFlags>,
 }
 
@@ -76,7 +85,7 @@ pub type BackendFactory = Arc<dyn Fn() -> Box<dyn AudioBackend> + Send + Sync>;
 /// Link from the device thread to the mixer: where to write and at what rate.
 pub struct OutputLink {
     pub producer: Producer<f32>,
-    pub played: Arc<AtomicU64>,
+    pub counters: Arc<DeviceCounters>,
     pub sample_rate: u32,
 }
 
@@ -86,12 +95,15 @@ pub fn fill_device_buffer<T>(
     data: &mut [T],
     channels: usize,
     consumer: &mut Consumer<f32>,
-    played: &AtomicU64,
+    counters: &DeviceCounters,
 ) where
     T: SizedSample + FromSample<f32>,
 {
     let channels = channels.max(1);
     let frames = data.len() / channels;
+    counters
+        .largest_callback
+        .fetch_max(frames as u32, Ordering::Relaxed);
     let n = frames.min(consumer.slots() / 2);
     let mut written = 0;
     if n > 0
@@ -127,7 +139,7 @@ pub fn fill_device_buffer<T>(
             }
         }
         chunk.commit_all();
-        played.fetch_add(n as u64, Ordering::Relaxed);
+        counters.played.fetch_add(n as u64, Ordering::Relaxed);
         written = n * channels;
     }
     for s in &mut data[written..] {
@@ -173,12 +185,12 @@ where
     let channels = config.channels as usize;
     let Feed {
         mut consumer,
-        played,
+        counters,
         flags,
     } = feed;
     device.build_output_stream::<T, _, _>(
         config,
-        move |data: &mut [T], _| fill_device_buffer(data, channels, &mut consumer, &played),
+        move |data: &mut [T], _| fill_device_buffer(data, channels, &mut consumer, &counters),
         move |err: cpal::Error| match err.kind() {
             cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied => {}
             cpal::ErrorKind::DeviceChanged => flags.rerouted.store(true, Ordering::SeqCst),
@@ -357,11 +369,11 @@ fn device_thread(
      -> Result<(), String> {
         *current = None; // stop the old stream first
         let (producer, consumer) = RingBuffer::<f32>::new(RING_FRAMES * 2);
-        let played = Arc::new(AtomicU64::new(0));
+        let counters = Arc::new(DeviceCounters::default());
         let flags = Arc::new(StreamFlags::default());
         match backend.open(Feed {
             consumer,
-            played: played.clone(),
+            counters: counters.clone(),
             flags: flags.clone(),
         }) {
             Ok(stream) => {
@@ -377,7 +389,7 @@ fn device_thread(
                 };
                 on_link(OutputLink {
                     producer,
-                    played,
+                    counters,
                     sample_rate: stream.sample_rate,
                 });
                 *current = Some(Current { stream, flags });
@@ -528,12 +540,12 @@ impl AudioBackend for FakeBackend {
         let thread = thread::spawn(move || {
             let Feed {
                 mut consumer,
-                played,
+                counters,
                 ..
             } = feed;
             let mut buf = vec![0f32; period * 2];
             while !s.load(Ordering::SeqCst) {
-                fill_device_buffer(&mut buf, 2, &mut consumer, &played);
+                fill_device_buffer(&mut buf, 2, &mut consumer, &counters);
                 lock(&captured).extend_from_slice(&buf);
                 thread::sleep(sleep);
             }
@@ -566,28 +578,33 @@ mod tests {
         for x in [0.5, -0.5, 1.0, 0.0] {
             p.push(x).unwrap();
         }
-        let played = AtomicU64::new(0);
+        let counters = DeviceCounters::default();
         // Stereo device, more room than data: rest is silence.
         let mut out = [9f32; 8];
-        fill_device_buffer(&mut out, 2, &mut c, &played);
+        fill_device_buffer(&mut out, 2, &mut c, &counters);
         assert_eq!(out, [0.5, -0.5, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-        assert_eq!(played.load(Ordering::Relaxed), 2);
+        assert_eq!(counters.played.load(Ordering::Relaxed), 2);
         // Mono device averages, 4-channel device fills the extra channels with silence.
         for x in [0.5, -0.5, 1.0, 0.0] {
             p.push(x).unwrap();
         }
         let mut mono = [9f32; 1];
-        fill_device_buffer(&mut mono, 1, &mut c, &played);
+        fill_device_buffer(&mut mono, 1, &mut c, &counters);
         assert_eq!(mono, [0.0]);
         let mut quad = [9i16; 4];
-        fill_device_buffer(&mut quad, 4, &mut c, &played);
+        fill_device_buffer(&mut quad, 4, &mut c, &counters);
         assert_eq!(quad[0], i16::MAX);
         assert_eq!(&quad[1..], &[0, 0, 0]);
         // Unsigned formats are centred.
         let mut u = [0u16; 2];
-        fill_device_buffer(&mut u, 2, &mut c, &played);
+        fill_device_buffer(&mut u, 2, &mut c, &counters);
         assert_eq!(u, [u16::EQUILIBRIUM; 2]);
-        assert_eq!(played.load(Ordering::Relaxed), 4);
+        assert_eq!(counters.played.load(Ordering::Relaxed), 4);
+        assert_eq!(
+            counters.largest_callback.load(Ordering::Relaxed),
+            4,
+            "the size of the biggest request, underrun or not"
+        );
     }
 
     #[test]
@@ -707,10 +724,12 @@ mod tests {
             link.producer.push(0.25).unwrap();
         }
         let t0 = Instant::now();
-        while link.played.load(Ordering::Relaxed) < 50 && t0.elapsed() < Duration::from_secs(2) {
+        while link.counters.played.load(Ordering::Relaxed) < 50
+            && t0.elapsed() < Duration::from_secs(2)
+        {
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(link.played.load(Ordering::Relaxed), 50);
+        assert_eq!(link.counters.played.load(Ordering::Relaxed), 50);
         assert!(lock(&captured).contains(&0.25));
         assert!(matches!(
             dc.status(),

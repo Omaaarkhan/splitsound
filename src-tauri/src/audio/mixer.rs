@@ -292,6 +292,199 @@ mod tests {
         assert_eq!(m.loop_range(), Some((19_000, 20_000)));
     }
 
+    /// One stem whose level is `before` up to frame `split`, then `after`.
+    fn two_levels(before: f32, after: f32, split: usize, frames: usize) -> Vec<f32> {
+        let mut buf = dc(before, before, split);
+        buf.extend(dc(after, after, frames - split));
+        buf
+    }
+
+    /// Largest change between neighbouring samples of the left channel.
+    fn largest_step(out: &[f32]) -> f32 {
+        let left: Vec<f32> = out.iter().step_by(2).copied().collect();
+        left.windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0f32, f32::max)
+    }
+
+    /// Steepest slope a crossfade between -0.5 and 0.5 needs, plus rounding.
+    const CROSSFADE_STEP: f32 = 1.0 / JUMP_FADE_FRAMES as f32 * 1.05;
+
+    #[test]
+    fn a_seek_past_the_loop_end_plays_on_without_a_click() {
+        let stem = two_levels(0.5, -0.5, 60_000, 100_000);
+        let mut m = MixerCore::new(1, 100_000);
+        m.set_loop(Some((1_000, 30_000)));
+        m.seek(2_000);
+        m.play();
+        let (mut out, _) = render(&mut m, &[&stem], &stem, 2_000);
+        m.seek(80_000);
+        let (more, _) = render(&mut m, &[&stem], &stem, 2_000);
+        out.extend(more);
+        assert_eq!(m.position(), 82_000, "the loop must not pull the head back");
+        assert!(largest_step(&out) < CROSSFADE_STEP);
+        // It runs to the end of the track, then play goes back into the loop.
+        let (_, o) = render(&mut m, &[&stem], &stem, 20_000);
+        assert!(o.reached_end);
+        m.play();
+        assert_eq!(m.position(), 1_000);
+
+        // Starting exactly on the loop end is past it too.
+        render(&mut m, &[&stem], &stem, 1_000);
+        m.pause();
+        render(&mut m, &[&stem], &stem, 1_000);
+        m.seek(30_000);
+        m.play();
+        render(&mut m, &[&stem], &stem, 1_000);
+        assert_eq!(m.position(), 31_000);
+        // Back inside, the loop holds again.
+        m.seek(29_000);
+        render(&mut m, &[&stem], &stem, 1_500);
+        assert_eq!(m.position(), 1_500);
+    }
+
+    #[test]
+    fn setting_a_loop_behind_the_head_moves_the_head_into_it() {
+        let stem = two_levels(0.5, -0.5, 60_000, 100_000);
+        let mut m = MixerCore::new(1, 100_000);
+        // Paused.
+        m.seek(30_000);
+        m.set_loop(Some((1_000, 30_000)));
+        assert_eq!(m.position(), 1_000);
+        // Playing: the same, with a crossfade.
+        m.set_loop(None);
+        m.seek(70_000);
+        m.play();
+        let (mut out, _) = render(&mut m, &[&stem], &stem, 1_000);
+        m.set_loop(Some((1_000, 30_000)));
+        assert_eq!(m.position(), 1_000);
+        let (more, _) = render(&mut m, &[&stem], &stem, 1_000);
+        out.extend(more);
+        assert_eq!(m.position(), 2_000);
+        assert!(largest_step(&out) < CROSSFADE_STEP);
+        // Clearing the loop, or setting one ahead of the head, moves nothing.
+        m.set_loop(None);
+        assert_eq!(m.position(), 2_000);
+        m.set_loop(Some((5_000, 9_000)));
+        assert_eq!(m.position(), 2_000);
+    }
+
+    #[test]
+    fn rapid_seeks_do_not_click() {
+        let stem = two_levels(0.5, -0.5, 50_000, 100_000);
+        let mut m = MixerCore::new(1, 100_000);
+        m.play();
+        let (mut out, _) = render(&mut m, &[&stem], &stem, 1_000);
+        // Two seeks before anything is rendered.
+        m.seek(60_000);
+        m.seek(70_000);
+        assert_eq!(m.position(), 70_000);
+        let (more, _) = render(&mut m, &[&stem], &stem, 1_000);
+        out.extend(more);
+        assert_eq!(m.position(), 71_000);
+        // More seeks in the middle of a crossfade: the last one wins.
+        m.seek(10_000);
+        out.extend(render(&mut m, &[&stem], &stem, 200).0);
+        m.seek(80_000);
+        m.seek(90_000);
+        assert_eq!(m.position(), 90_000, "reported before it is heard");
+        out.extend(render(&mut m, &[&stem], &stem, 1_000).0);
+        let fade = JUMP_FADE_FRAMES as u64;
+        assert_eq!(m.position(), 90_000 + 1_000 - (fade - 200));
+        assert!((out[out.len() - 1] + 0.5).abs() < 1e-6);
+        // Scrubbing back and forth, a seek every 100 frames.
+        for i in 0..50u64 {
+            m.seek(if i % 2 == 0 { 5_000 + i } else { 95_000 - i });
+            out.extend(render(&mut m, &[&stem], &stem, 100).0);
+        }
+        assert!(
+            largest_step(&out) < CROSSFADE_STEP,
+            "click: step {}",
+            largest_step(&out)
+        );
+        // Pausing during all that ends up where the last seek went.
+        m.seek(40_000);
+        m.seek(20_000);
+        m.pause();
+        let (_, o) = render(&mut m, &[&stem], &stem, 1_000);
+        assert!(o.stopped);
+        assert!((20_000..20_000 + 2 * fade).contains(&m.position()));
+    }
+
+    #[test]
+    fn a_seek_to_the_end_fades_out_before_stopping() {
+        let stem = dc(0.5, 0.5, 50_000);
+        let mut m = MixerCore::new(1, 50_000);
+        m.play();
+        let (mut out, _) = render(&mut m, &[&stem], &stem, 1_000);
+        m.seek(50_000);
+        let (more, o) = render(&mut m, &[&stem], &stem, 1_000);
+        out.extend(more);
+        assert!(o.reached_end);
+        assert_eq!(m.position(), 50_000);
+        assert!(largest_step(&out) < CROSSFADE_STEP);
+    }
+
+    #[test]
+    fn a_loop_wrap_right_after_a_seek_does_not_click() {
+        let stem = two_levels(0.5, -0.5, 20_000, 50_000);
+        let mut m = MixerCore::new(1, 50_000);
+        m.set_loop(Some((1_000, 30_000)));
+        m.play();
+        let (mut out, _) = render(&mut m, &[&stem], &stem, 1_000);
+        // Lands 100 frames before the loop end, inside the crossfade.
+        m.seek(29_900);
+        out.extend(render(&mut m, &[&stem], &stem, 2_000).0);
+        assert!((1_000..4_000).contains(&m.position()), "{}", m.position());
+        assert!(
+            largest_step(&out) < CROSSFADE_STEP,
+            "click: step {}",
+            largest_step(&out)
+        );
+    }
+
+    #[test]
+    fn looping_the_whole_song_is_seamless() {
+        let stem = dc(0.5, 0.5, 5_000);
+        let mut m = MixerCore::new(1, 5_000);
+        m.set_loop(Some((0, 5_000)));
+        m.play();
+        let (out, o) = render(&mut m, &[&stem], &stem, 12_000);
+        assert!(!o.reached_end);
+        assert_eq!(m.position(), 2_000);
+        let settled = &out[TRANSPORT_FADE_FRAMES as usize * 2..];
+        assert!(settled.iter().all(|x| (x - 0.5).abs() < 1e-6));
+
+        // The same on the slow path, while a gain change is still settling.
+        m.set_master_db(-0.001);
+        m.seek(4_990);
+        let (out, _) = render(&mut m, &[&stem], &stem, 1_000);
+        assert!(out.iter().all(|x| (x - 0.5).abs() < 1e-3));
+
+        // A loop ending just before the end of the track only fades over what
+        // is left of it.
+        m.set_loop(Some((0, 4_950)));
+        let (out, _) = render(&mut m, &[&stem], &stem, 12_000);
+        assert!(out.iter().all(|x| (x - 0.5).abs() < 1e-3));
+    }
+
+    #[test]
+    fn a_seek_to_the_end_keeps_a_loop_that_ends_there_going() {
+        let stem = dc(0.5, 0.5, 50_000);
+        for start in [0, 10_000] {
+            let mut m = MixerCore::new(1, 50_000);
+            m.set_loop(Some((start, 50_000)));
+            m.play();
+            render(&mut m, &[&stem], &stem, 2_000);
+            m.seek(50_000);
+            let (out, o) = render(&mut m, &[&stem], &stem, 2_000);
+            assert!(!o.reached_end);
+            assert!(m.is_playing());
+            assert_eq!(m.position(), start + 1_999);
+            assert!(largest_step(&out) < CROSSFADE_STEP);
+        }
+    }
+
     #[test]
     fn reaching_the_end_stops_at_the_end() {
         let a = dc(0.5, 0.5, 1_000);

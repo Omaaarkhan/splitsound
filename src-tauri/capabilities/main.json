@@ -34,6 +34,7 @@
     "allow-playback-set-source",
     "allow-playback-set-loop",
     "allow-export-stems",
+    "allow-cancel-export",
     "allow-prepare-drag",
     "allow-list-models",
     "allow-download-models",

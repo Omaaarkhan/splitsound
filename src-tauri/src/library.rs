@@ -344,11 +344,13 @@ impl Library {
         Ok(self.root.join(id))
     }
 
-    /// A fresh staging folder for an import.
+    /// A fresh staging folder for an import. Waits for the library to be
+    /// loaded: loading it clears away every staging folder it finds.
     pub fn staging_dir(&self, id: &str) -> IpcResult<PathBuf> {
         if !is_valid_session_id(id) {
             return Err(invalid_id());
         }
+        self.wait_ready();
         Ok(self.root.join(format!(".staging-{id}")))
     }
 
@@ -438,7 +440,19 @@ impl Library {
         id: &str,
         f: impl FnOnce(&mut Session, &mut Option<SplitSummary>) -> R,
     ) -> IpcResult<(Session, R)> {
-        self.update_inner(id, None, f)
+        self.update_inner(id, None, true, f)
+    }
+
+    /// Like [`Library::update`], for a change that must happen even if the
+    /// disk refuses it, such as the end of a job: a session must never stay
+    /// `splitting` because it could not be saved. What is on disk catches up
+    /// with the next save, or is repaired on the next start.
+    pub fn settle<R>(
+        &self,
+        id: &str,
+        f: impl FnOnce(&mut Session, &mut Option<SplitSummary>) -> R,
+    ) -> IpcResult<(Session, R)> {
+        self.update_inner(id, None, false, f)
     }
 
     /// Like [`Library::update`], also recording a refreshed `size_bytes` in the
@@ -449,13 +463,14 @@ impl Library {
         size: u64,
         f: impl FnOnce(&mut Session, &mut Option<SplitSummary>) -> R,
     ) -> IpcResult<(Session, R)> {
-        self.update_inner(id, Some(size), f)
+        self.update_inner(id, Some(size), true, f)
     }
 
     fn update_inner<R>(
         &self,
         id: &str,
         new_size: Option<u64>,
+        must_save: bool,
         f: impl FnOnce(&mut Session, &mut Option<SplitSummary>) -> R,
     ) -> IpcResult<(Session, R)> {
         self.wait_ready();
@@ -472,7 +487,13 @@ impl Library {
             previous_split: prev.clone(),
             size_bytes: Some(size),
         };
-        write_stored(&dir, &stored).map_err(|e| IpcError::io("save the song", &e))?;
+        if let Err(e) = write_stored(&dir, &stored) {
+            let error = IpcError::io("save the song", &e);
+            if must_save {
+                return Err(error);
+            }
+            log::warn!("library: session {id} changed in memory only");
+        }
         entry.session = session.clone();
         entry.previous_split = prev;
         entry.size = size;
@@ -675,6 +696,42 @@ mod tests {
         assert!(!dir.join("stems.partial").exists());
         assert!(!dir.join(".session.json.tmp-abc").exists());
         assert!(!root.join(".staging-whatever").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_import_during_startup_keeps_its_staging_folder() {
+        let root = temp_root();
+        let lib = Library::new_deferred(root.clone()).unwrap();
+        let id = util::new_session_id();
+        std::thread::scope(|scope| {
+            let importing = scope.spawn(|| import(&lib, &sample_session(&id)));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!importing.is_finished(), "waits for the library");
+            lib.hydrate(None).unwrap();
+            importing.join().unwrap();
+        });
+        assert!(lib.contains(&id));
+        assert!(root.join(&id).join("mix.wav").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn settling_a_session_survives_a_failed_save() {
+        let root = temp_root();
+        let (lib, _) = Library::open(root.clone()).unwrap();
+        let id = util::new_session_id();
+        import(&lib, &sample_session(&id));
+        // Nothing can be saved without the session's folder.
+        fs::remove_dir_all(root.join(&id)).unwrap();
+        assert!(
+            lib.update(&id, |s, _| s.status = SessionStatus::Splitting)
+                .is_err()
+        );
+        assert_eq!(lib.get(&id).unwrap().status, SessionStatus::Imported);
+        lib.settle(&id, |s, _| s.status = SessionStatus::Failed)
+            .unwrap();
+        assert_eq!(lib.get(&id).unwrap().status, SessionStatus::Failed);
         fs::remove_dir_all(root).unwrap();
     }
 

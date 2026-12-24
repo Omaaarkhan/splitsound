@@ -8,7 +8,8 @@
 //!   allow-listed publisher host (upstream checkpoints). Redirects are
 //!   followed by hand and must stay on HTTPS and on allow-listed hosts.
 //! * A download is cut off the moment it exceeds the pinned size, and its
-//!   SHA-256 must match before it is decompressed.
+//!   SHA-256 must match before it is decompressed. One that broke off is
+//!   resumed; both checks are on the whole file (see `download.rs`).
 //! * Decompression (pure-Rust zstd) is bounded by the pinned size of the
 //!   result, whose SHA-256 must match too.
 //! * Files are written to a temporary name and renamed into place only
@@ -18,17 +19,25 @@
 //! * A restricted model is never fetched or installed unless the caller
 //!   passes `accept_restricted = true`.
 //! * Files imported by hand go through the same checks.
+//!
+//! Work on one model never waits for a download of another. Installed files
+//! only ever appear and disappear whole (rename, delete), so reading them
+//! needs no lock; what is claimed is one model at a time, by whoever is
+//! installing or removing it.
 
-use std::collections::HashSet;
-use std::fs::File;
+use std::collections::{HashMap, HashSet};
+use std::fs::{File, Metadata};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
 use crate::checkpoint::{convert_verified_checkpoint_bytes, hex};
+use crate::download::{
+    CANCEL_POLL, Opener, RETRY_DELAYS, download_failed, fetch, http_get, open_local,
+};
 use crate::error::{Error, ErrorCode, Result};
 use crate::manifest::{
     Manifest, ModelEntry, PinnedFile, UPSTREAM_HOSTS, is_safe_file_name, parse_https_url,
@@ -48,8 +57,6 @@ const RELEASE_HOSTS: &[&str] = &[
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
 ];
-
-const MAX_REDIRECTS: usize = 5;
 
 /// Where the store gets files from.
 #[derive(Debug, Clone)]
@@ -160,24 +167,43 @@ pub struct ModelStore {
     dir: PathBuf,
     manifest: Manifest,
     source: ModelSource,
-    /// Serialises installs and removals.
-    busy: Mutex<()>,
+    /// The models being installed or removed right now, and the bytes
+    /// received so far for each. Locked for a moment at a time only.
+    claims: Mutex<HashMap<String, u64>>,
+    /// Signalled when a claim is released.
+    claim_released: Condvar,
 }
 
-fn download_failed(detail: impl std::fmt::Display) -> Error {
-    Error::new(
-        ErrorCode::ModelDownloadFailed,
-        "The model download did not complete correctly. Please try again",
-    )
-    .with_detail(detail)
+/// How long a removal waits for an install of the same model to end. Long
+/// enough for a cancelled one to wind up.
+const REMOVE_WAIT: Duration = Duration::from_secs(2);
+
+/// The exclusive right to install or remove one model. Released on drop.
+struct Claim<'a> {
+    store: &'a ModelStore,
+    id: &'a str,
 }
 
-fn offline(detail: impl std::fmt::Display) -> Error {
-    Error::new(
-        ErrorCode::Offline,
-        "SplitSound could not reach the internet to download a model",
-    )
-    .with_detail(detail)
+impl Claim<'_> {
+    /// Passes download progress on, to `observer` and to anyone waiting for
+    /// the same model. The number shown never goes down: when a download
+    /// has to start over it stands still until it has caught up.
+    fn progress(&self, observer: &dyn DownloadObserver, received: u64, total: u64) {
+        let shown = {
+            let mut claims = self.store.lock_claims();
+            let shown = claims.entry(self.id.to_string()).or_insert(0);
+            *shown = received.max(*shown);
+            *shown
+        };
+        observer.progress(self.id, shown, total);
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.store.lock_claims().remove(self.id);
+        self.store.claim_released.notify_all();
+    }
 }
 
 fn terms_required(entry: &ModelEntry) -> Error {
@@ -208,6 +234,18 @@ fn damaged(entry: &ModelEntry, detail: impl std::fmt::Display) -> Error {
     .with_detail(detail)
 }
 
+/// Deletes an installed file that has the right size but the wrong contents.
+/// Left in place it would keep passing for installed and could never be
+/// repaired. `read` is what was opened; a file that has been replaced since
+/// is left alone.
+fn discard_damaged(path: &Path, read: &Metadata) {
+    let same = std::fs::metadata(path)
+        .is_ok_and(|now| now.len() == read.len() && now.modified().ok() == read.modified().ok());
+    if same {
+        let _ = remove_file_retry(path);
+    }
+}
+
 impl ModelStore {
     /// Opens (creating if needed) the store at `dir` with the compiled-in
     /// manifest and the default download source.
@@ -235,7 +273,8 @@ impl ModelStore {
             dir,
             manifest,
             source,
-            busy: Mutex::new(()),
+            claims: Mutex::new(HashMap::new()),
+            claim_released: Condvar::new(),
         })
     }
 
@@ -298,7 +337,82 @@ impl ModelStore {
         Ok(self.status_of(self.manifest.get(id)?))
     }
 
+    fn lock_claims(&self) -> MutexGuard<'_, HashMap<String, u64>> {
+        self.claims.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Claims `entry` for an install. While someone else is installing it,
+    /// waits, shows that download's progress and watches for a cancel.
+    fn claim_to_install<'a>(
+        &'a self,
+        entry: &'a ModelEntry,
+        observer: &dyn DownloadObserver,
+    ) -> Result<Claim<'a>> {
+        let mut shown = 0u64;
+        loop {
+            if observer.is_cancelled() {
+                return Err(Error::cancelled());
+            }
+            let received = {
+                let mut claims = self.lock_claims();
+                if claims.contains_key(&entry.id) {
+                    claims = self
+                        .claim_released
+                        .wait_timeout(claims, CANCEL_POLL)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+                match claims.get(&entry.id) {
+                    Some(received) => *received,
+                    None => {
+                        claims.insert(entry.id.clone(), shown);
+                        return Ok(Claim {
+                            store: self,
+                            id: &entry.id,
+                        });
+                    }
+                }
+            };
+            if received > shown {
+                shown = received;
+                observer.progress(&entry.id, shown, entry.download_bytes());
+            }
+        }
+    }
+
+    /// Claims `entry` for a removal, or says that it is being downloaded.
+    fn claim_to_remove<'a>(&'a self, entry: &'a ModelEntry) -> Result<Claim<'a>> {
+        let deadline = Instant::now() + REMOVE_WAIT;
+        let mut claims = self.lock_claims();
+        while claims.contains_key(&entry.id) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Error::new(
+                    ErrorCode::Busy,
+                    format!(
+                        "The model \u{201c}{}\u{201d} is being downloaded; cancel the download before removing it",
+                        entry.name
+                    ),
+                ));
+            }
+            claims = self
+                .claim_released
+                .wait_timeout(claims, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        claims.insert(entry.id.clone(), 0);
+        Ok(Claim {
+            store: self,
+            id: &entry.id,
+        })
+    }
+
     /// Installs `id` if it is not installed yet.
+    ///
+    /// Several models can be installed at the same time. A second caller
+    /// for the same model waits for the first instead of downloading it
+    /// again, and can be cancelled while it waits.
     ///
     /// `accept_restricted` must be `true` for a restricted model; without
     /// it nothing is fetched and the error code is `terms_required`.
@@ -316,7 +430,11 @@ impl ModelStore {
         if entry.restricted && !accept_restricted {
             return Err(terms_required(entry));
         }
-        let _guard = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_installed(id) {
+            return Ok(());
+        }
+        let claim = self.claim_to_install(entry, observer)?;
+        // Someone else may have finished it in the meantime.
         if self.is_installed(id) {
             return Ok(());
         }
@@ -336,7 +454,7 @@ impl ModelStore {
             let (_tmp, file) = self.fetch_project_file(
                 download,
                 &mut |n| {
-                    observer.progress(&entry.id, done + n, total);
+                    claim.progress(observer, done + n, total);
                 },
                 observer,
             )?;
@@ -362,7 +480,7 @@ impl ModelStore {
                 &weights.upstream.url,
                 &pinned,
                 &mut |n| {
-                    observer.progress(&entry.id, done + n, total);
+                    claim.progress(observer, done + n, total);
                 },
                 observer,
             )?;
@@ -373,7 +491,7 @@ impl ModelStore {
                 &CancelOnly(observer),
             )?;
         }
-        observer.progress(&entry.id, total, total);
+        claim.progress(observer, total, total);
         Ok(())
     }
 
@@ -399,9 +517,12 @@ impl ModelStore {
     }
 
     /// Removes a model's files. Not an error if it was not installed.
+    ///
+    /// # Errors
+    /// `not_found`; `busy` while the same model is being downloaded.
     pub fn remove(&self, id: &str) -> Result<()> {
         let entry = self.manifest.get(id)?;
-        let _guard = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        let _claim = self.claim_to_remove(entry)?;
         let mut files = vec![&entry.file];
         files.extend(entry.weights.as_ref().map(|w| &w.file));
         for f in files {
@@ -416,6 +537,7 @@ impl ModelStore {
     }
 
     /// Fully re-checks an installed model's files against the manifest.
+    /// Like [`ModelStore::load`], deletes a file whose contents are wrong.
     ///
     /// # Errors
     /// `model_missing` if a file is absent or does not match.
@@ -429,11 +551,13 @@ impl ModelStore {
     /// For a model with external weights the graph is also checked to
     /// reference exactly its own weights file and nothing else; for a
     /// self-contained model, to reference no external file at all.
+    ///
+    /// A file whose contents are wrong is deleted, so the model counts as
+    /// missing from then on and can simply be downloaded again.
     pub fn load(&self, id: &str) -> Result<VerifiedModel> {
         type VerifiedLocationsCache = OnceLock<Mutex<HashSet<(String, String, Option<String>)>>>;
         static VERIFIED_LOCATIONS: VerifiedLocationsCache = OnceLock::new();
         let entry = self.manifest.get(id)?;
-        let _guard = self.busy.lock().unwrap_or_else(|e| e.into_inner());
         let graph = self.read_verified(entry, &entry.file)?;
         let expected_ext = entry.weights.as_ref().map(|w| w.file.name.as_str());
         let cache_key = (
@@ -524,6 +648,8 @@ impl ModelStore {
             }
         }
         if hex(&hasher.finalize()) != file.sha256 {
+            drop(f);
+            discard_damaged(&path, &meta);
             return Err(damaged(entry, format!("{}: SHA-256 mismatch", file.name)));
         }
         Ok(data)
@@ -579,7 +705,6 @@ impl ModelStore {
             return Err(download_failed("file changed while it was being imported"));
         }
         let digest = hex(&Sha256::digest(&data));
-        let _guard = self.busy.lock().unwrap_or_else(|e| e.into_inner());
         for entry in &self.manifest.models {
             let gate = || {
                 if entry.restricted && !accept_restricted {
@@ -708,16 +833,23 @@ impl ModelStore {
         on_bytes: &mut dyn FnMut(u64),
         observer: &dyn DownloadObserver,
     ) -> Result<(TempFile, File)> {
-        let (reader, length) = match &self.source {
-            ModelSource::Directory(dir) => (open_local(&dir.join(&file.name))?, None),
-            ModelSource::Release { base_url } => {
-                let url = format!("{base_url}{}", file.name);
-                http_get(&url, RELEASE_HOSTS, file.size_bytes)?
-            }
+        let base_url = match &self.source {
+            ModelSource::Release { base_url } => base_url.as_str(),
+            ModelSource::Directory(_) => "",
         };
+        let url = format!("{base_url}{}", file.name);
+        let (open, retry_delays) = self.opener(url, RELEASE_HOSTS, file);
         let dst = self.path_of(file);
         let (tmp, mut out) = create_temp_sibling(&dst).map_err(|e| Error::from_write(&e, &dst))?;
-        fetch_from_reader(reader, length, file, &mut out, &dst, on_bytes, observer)?;
+        fetch(
+            &open,
+            retry_delays,
+            file,
+            &mut out,
+            &dst,
+            on_bytes,
+            observer,
+        )?;
         out.seek(SeekFrom::Start(0))
             .map_err(|e| Error::from_read(&e, tmp.path()))?;
         Ok((tmp, out))
@@ -730,22 +862,55 @@ impl ModelStore {
         on_bytes: &mut dyn FnMut(u64),
         observer: &dyn DownloadObserver,
     ) -> Result<Vec<u8>> {
-        let (reader, length) = match &self.source {
-            ModelSource::Directory(dir) => (open_local(&dir.join(&file.name))?, None),
-            ModelSource::Release { .. } => http_get(url, UPSTREAM_HOSTS, file.size_bytes)?,
-        };
+        let (open, retry_delays) = self.opener(url.to_string(), UPSTREAM_HOSTS, file);
         let mut out = Vec::new();
         out.try_reserve_exact(file.size_bytes as usize)
             .map_err(|_| Error::out_of_memory())?;
         let label = self.dir.join(&file.name);
-        fetch_from_reader(reader, length, file, &mut out, &label, on_bytes, observer)?;
+        fetch(
+            &open,
+            retry_delays,
+            file,
+            &mut out,
+            &label,
+            on_bytes,
+            observer,
+        )?;
         Ok(out)
     }
 
+    /// How to open `file`: from `url`, or by its name in the local folder
+    /// that stands in for the server. A local file is never retried.
+    fn opener(
+        &self,
+        url: String,
+        hosts: &'static [&'static str],
+        file: &PinnedFile,
+    ) -> (Opener, &'static [Duration]) {
+        match &self.source {
+            ModelSource::Directory(dir) => {
+                let path = dir.join(&file.name);
+                (Arc::new(move |_| open_local(&path)), &[])
+            }
+            ModelSource::Release { .. } => {
+                let size = file.size_bytes;
+                (
+                    Arc::new(move |offset| http_get(&url, hosts, offset, size)),
+                    RETRY_DELAYS,
+                )
+            }
+        }
+    }
+
     /// Removes leftover temporary files from interrupted installs. Call
-    /// when no install is running (for example at start-up).
+    /// when nothing is being installed or imported (for example at
+    /// start-up); does nothing while a download is running.
     pub fn clean_temp_files(&self) {
-        let _guard = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        // Held to the end, so that no download can start meanwhile.
+        let claims = self.lock_claims();
+        if !claims.is_empty() {
+            return;
+        }
         if let Ok(entries) = std::fs::read_dir(&self.dir) {
             for e in entries.flatten() {
                 if e.file_name().to_string_lossy().ends_with(".part") {
@@ -763,161 +928,6 @@ fn upstream_file_name(url: &str) -> Result<&str> {
         .and_then(|(_, path)| path.rsplit('/').next())
         .filter(|n| is_safe_file_name(n))
         .ok_or_else(|| Error::internal("upstream URL has no usable file name"))
-}
-
-fn open_local(path: &Path) -> Result<Box<dyn Read>> {
-    match std::fs::metadata(path) {
-        Ok(m) if !m.is_file() => {
-            return Err(download_failed(format!(
-                "{}: not a regular file",
-                path.display()
-            )));
-        }
-        Ok(_) => {}
-        Err(e) => return Err(download_failed(format!("{}: {e}", path.display()))),
-    }
-    match File::open(path) {
-        Ok(f) => Ok(Box::new(f)),
-        Err(e) => Err(download_failed(format!("{}: {e}", path.display()))),
-    }
-}
-
-/// Streams `reader` into `out`, enforcing the pinned size while the bytes
-/// arrive and the pinned SHA-256 at the end.
-fn fetch_from_reader<W: Write>(
-    reader: Box<dyn Read>,
-    declared_length: Option<u64>,
-    file: &PinnedFile,
-    out: &mut W,
-    dest: &Path,
-    on_bytes: &mut dyn FnMut(u64),
-    observer: &dyn DownloadObserver,
-) -> Result<()> {
-    if let Some(len) = declared_length
-        && len != file.size_bytes
-    {
-        return Err(download_failed(format!(
-            "{}: server announced {len} bytes, expected {}",
-            file.name, file.size_bytes
-        )));
-    }
-    let mut reader = reader;
-    let mut hasher = Sha256::new();
-    let mut received = 0u64;
-    let mut buf = vec![0u8; 1 << 19];
-    let mut last_report = std::time::Instant::now();
-    loop {
-        if observer.is_cancelled() {
-            return Err(Error::cancelled());
-        }
-        let n = match reader.read(&mut buf) {
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(download_failed(format!("{}: {e}", file.name))),
-        };
-        if n == 0 {
-            break;
-        }
-        received += n as u64;
-        // The size cap: never keep more than the manifest says.
-        if received > file.size_bytes {
-            return Err(download_failed(format!(
-                "{}: larger than expected",
-                file.name
-            )));
-        }
-        hasher.update(&buf[..n]);
-        out.write_all(&buf[..n])
-            .map_err(|e| Error::from_write(&e, dest))?;
-        if last_report.elapsed() >= Duration::from_millis(150) {
-            last_report = std::time::Instant::now();
-            on_bytes(received);
-        }
-    }
-    if received != file.size_bytes {
-        return Err(download_failed(format!(
-            "{}: received {received} of {} bytes",
-            file.name, file.size_bytes
-        )));
-    }
-    if hex(&hasher.finalize()) != file.sha256 {
-        return Err(download_failed(format!("{}: SHA-256 mismatch", file.name)));
-    }
-    on_bytes(received);
-    Ok(())
-}
-
-fn http_agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::Agent::config_builder()
-            .https_only(true)
-            .max_redirects(0)
-            .max_redirects_will_error(false)
-            .http_status_as_error(false)
-            .timeout_resolve(Some(Duration::from_secs(20)))
-            .timeout_connect(Some(Duration::from_secs(20)))
-            .timeout_recv_response(Some(Duration::from_secs(30)))
-            .timeout_per_read(Some(Duration::from_secs(60)))
-            .user_agent("SplitSound")
-            .build()
-            .into()
-    })
-}
-
-/// GETs `url` over HTTPS, following at most [`MAX_REDIRECTS`] redirects by
-/// hand so every hop can be checked: HTTPS only, host on `allowed_hosts`.
-/// Returns the body (hard-capped at `max_bytes`) and its announced length.
-fn http_get(
-    url: &str,
-    allowed_hosts: &[&str],
-    max_bytes: u64,
-) -> Result<(Box<dyn Read>, Option<u64>)> {
-    let agent = http_agent();
-    let mut current = url.to_string();
-    for _ in 0..=MAX_REDIRECTS {
-        let Some((host, _)) = parse_https_url(&current) else {
-            return Err(download_failed(format!(
-                "refusing non-HTTPS or malformed URL {current}"
-            )));
-        };
-        if !allowed_hosts.contains(&host) {
-            return Err(download_failed(format!("refusing unexpected host {host}")));
-        }
-        let response = agent.get(&current).call().map_err(|e| map_ureq_error(&e))?;
-        let status = response.status().as_u16();
-        if (300..400).contains(&status) {
-            let location = response
-                .headers()
-                .get("location")
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| download_failed("redirect without a location"))?;
-            // Only absolute HTTPS redirects are followed.
-            current = location.to_string();
-            continue;
-        }
-        if status != 200 {
-            return Err(download_failed(format!("{current}: HTTP {status}")));
-        }
-        let length = response.body().content_length();
-        let reader = response
-            .into_body()
-            .into_with_config()
-            .limit(max_bytes.saturating_add(1))
-            .reader();
-        return Ok((Box::new(reader), length));
-    }
-    Err(download_failed("too many redirects"))
-}
-
-fn map_ureq_error(e: &ureq::Error) -> Error {
-    match e {
-        ureq::Error::HostNotFound
-        | ureq::Error::ConnectionFailed
-        | ureq::Error::Timeout(_)
-        | ureq::Error::Io(_) => offline(e),
-        other => download_failed(other),
-    }
 }
 
 /// Checks which external data files an ONNX graph refers to.
@@ -1187,7 +1197,11 @@ mod tests {
         let e = s.store.load("m").unwrap_err();
         assert_eq!(e.code(), ErrorCode::ModelMissing);
         assert!(e.message().contains("damaged"));
+        // The bad file is gone, so trying again repairs it.
+        assert!(!s.store.is_installed("m"));
         assert!(s.store.verify("m").is_err());
+        s.store.install("m", false, &NoObserver).unwrap();
+        s.store.verify("m").unwrap();
         // A different size is not even "installed".
         std::fs::write(&path, &bytes[..20]).unwrap();
         assert!(!s.store.is_installed("m"));
@@ -1317,6 +1331,129 @@ mod tests {
         let e = s.store.install("m", false, &Stop).unwrap_err();
         assert_eq!(e.code(), ErrorCode::Cancelled);
         assert!(files_in(s.store.dir()).is_empty());
+    }
+
+    /// Blocks inside the first progress report until it is released, which
+    /// keeps the install it belongs to going.
+    struct Hold {
+        started: Mutex<std::sync::mpsc::Sender<()>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl DownloadObserver for Hold {
+        fn progress(&self, _: &str, _: u64, _: u64) {
+            let _ = self.started.lock().unwrap().send(());
+            let _ = self
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(20));
+        }
+    }
+
+    /// Runs `work` while an install of "m" is held up in the middle, then
+    /// lets that install finish.
+    fn during_an_install(store: &ModelStore, work: impl FnOnce()) {
+        let (started, has_started) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let hold = Hold {
+            started: Mutex::new(started),
+            release: Mutex::new(released),
+        };
+        std::thread::scope(|scope| {
+            let install = scope.spawn(|| store.install("m", false, &hold));
+            has_started.recv().unwrap();
+            work();
+            drop(release);
+            install.join().unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_download_does_not_hold_up_other_models() {
+        let z = zstd_raw(FAKE_ONNX);
+        let mut other = FAKE_ONNX.to_vec();
+        other[10] ^= 1;
+        let other_z = zstd_raw(&other);
+        let second = manifest_for(&other, &other_z, "");
+        let mut manifest = manifest_for(FAKE_ONNX, &z, "");
+        let mut entry = second.models[0].clone();
+        entry.id = "n".into();
+        entry.file.name = "n.onnx".into();
+        entry.download.as_mut().unwrap().name = "n.onnx.zst".into();
+        manifest.models.push(entry);
+        let s = setup(manifest, &[("m.onnx.zst", &z), ("n.onnx.zst", &other_z)]);
+        let by_hand = s.src.join("n.onnx.zst");
+        during_an_install(&s.store, || {
+            let t0 = Instant::now();
+            s.store.install("n", false, &NoObserver).unwrap();
+            assert_eq!(s.store.load("n").unwrap().graph, other);
+            s.store.remove("n").unwrap();
+            let imported = s.store.import_file(&by_hand, false).unwrap();
+            assert_eq!(imported.as_deref(), Some("n"));
+            assert!(t0.elapsed() < Duration::from_secs(5));
+        });
+        assert!(s.store.is_installed("m") && s.store.is_installed("n"));
+        assert_eq!(files_in(s.store.dir()), vec!["m.onnx", "n.onnx"]);
+    }
+
+    #[test]
+    fn a_second_caller_waits_for_the_same_download() {
+        let z = zstd_raw(FAKE_ONNX);
+        let s = setup(manifest_for(FAKE_ONNX, &z, ""), &[("m.onnx.zst", &z)]);
+        std::thread::scope(|scope| {
+            let mut second = None;
+            during_an_install(&s.store, || {
+                // Whoever waits can give up quickly.
+                struct CancelSoon(Instant);
+                impl DownloadObserver for CancelSoon {
+                    fn is_cancelled(&self) -> bool {
+                        self.0.elapsed() > Duration::from_millis(100)
+                    }
+                }
+                let t0 = Instant::now();
+                let e = s.store.install("m", false, &CancelSoon(t0)).unwrap_err();
+                assert_eq!(e.code(), ErrorCode::Cancelled);
+                assert!(t0.elapsed() < Duration::from_millis(500));
+
+                // The first one has the file; there is nothing left to
+                // download, so the second has to make do with that.
+                std::fs::remove_file(s.src.join("m.onnx.zst")).unwrap();
+                second = Some(scope.spawn(|| s.store.install("m", false, &NoObserver)));
+                std::thread::sleep(Duration::from_millis(50));
+            });
+            second.unwrap().join().unwrap().unwrap();
+        });
+        s.store.verify("m").unwrap();
+    }
+
+    #[test]
+    fn a_model_cannot_be_removed_while_it_is_downloading() {
+        let z = zstd_raw(FAKE_ONNX);
+        let s = setup(manifest_for(FAKE_ONNX, &z, ""), &[("m.onnx.zst", &z)]);
+        during_an_install(&s.store, || {
+            assert_eq!(s.store.remove("m").unwrap_err().code(), ErrorCode::Busy);
+        });
+        s.store.remove("m").unwrap();
+    }
+
+    #[test]
+    fn progress_never_goes_down_when_a_download_starts_over() {
+        struct Seen(Mutex<Vec<u64>>);
+        impl DownloadObserver for Seen {
+            fn progress(&self, _: &str, received: u64, _: u64) {
+                self.0.lock().unwrap().push(received);
+            }
+        }
+        let z = zstd_raw(FAKE_ONNX);
+        let s = setup(manifest_for(FAKE_ONNX, &z, ""), &[]);
+        let entry = s.store.manifest().get("m").unwrap();
+        let seen = Seen(Mutex::new(Vec::new()));
+        let claim = s.store.claim_to_install(entry, &seen).unwrap();
+        for received in [10, 50, 5, 40, 60] {
+            claim.progress(&seen, received, 100);
+        }
+        assert_eq!(*seen.0.lock().unwrap(), [10, 50, 50, 50, 60]);
     }
 
     #[test]
@@ -1561,23 +1698,6 @@ mod tests {
                 "https://github.com/Omaaarkhan/splitsound/releases/download/models-v1/"
             )
         );
-    }
-
-    #[test]
-    fn redirect_and_host_rules() {
-        // No network is used: these fail before any connection is made.
-        let e = http_get("http://github.com/x", RELEASE_HOSTS, 10)
-            .err()
-            .unwrap();
-        assert_eq!(e.code(), ErrorCode::ModelDownloadFailed);
-        let e = http_get("https://evil.example/x", RELEASE_HOSTS, 10)
-            .err()
-            .unwrap();
-        assert!(e.detail().unwrap().contains("unexpected host"));
-        let e = http_get("https://github.com/x", UPSTREAM_HOSTS, 10)
-            .err()
-            .unwrap();
-        assert!(e.detail().unwrap().contains("unexpected host"));
     }
 
     #[test]

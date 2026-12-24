@@ -9,7 +9,7 @@ mod common;
 
 use common::{Rng, Scratch, fixture, fixtures, tone_amplitude};
 use splitsound_core::ErrorCode;
-use splitsound_core::decode::{DecodeLimits, decode_file, decode_native};
+use splitsound_core::decode::{DecodeLimits, decode_file, decode_native, decode_to_wav};
 use splitsound_core::progress::{CancelFlag, NoProgress};
 
 const RATE: u32 = 44_100;
@@ -354,13 +354,194 @@ fn limits_are_enforced() {
             &NoProgress,
         )
         .unwrap_err();
-        assert_eq!(e.code(), ErrorCode::DecodeFailed, "{file}");
+        assert_eq!(e.code(), ErrorCode::UnsupportedFormat, "{file}");
         assert!(
             e.message().contains("longer than"),
             "{file}: {}",
             e.message()
         );
     }
+}
+
+/// Writes the given fixtures one after the other into one file.
+fn joined(dir: &Scratch, name: &str, parts: &[&str]) -> std::path::PathBuf {
+    let mut bytes = Vec::new();
+    for part in parts {
+        bytes.extend(std::fs::read(fixture(&format!("audio/{part}"))).unwrap());
+    }
+    let path = dir.path().join(name);
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+#[test]
+fn joined_files_play_to_the_end() {
+    let dir = Scratch::new("joined");
+    // One second each. MP3 encoders pad every file, and what is between two
+    // joined ones stays in.
+    let cases: [(&str, &[&str], &str, usize, usize); 6] = [
+        ("same.ogg", &["tone.ogg", "tone.ogg"], "Vorbis", 88_200, 0),
+        ("same.opus", &["tone.opus", "tone.opus"], "Opus", 88_200, 0),
+        // Another codec and sample rate from the second link on.
+        (
+            "mixed.ogg",
+            &["tone.ogg", "tone.opus", "tone.ogg"],
+            "Vorbis",
+            132_300,
+            2,
+        ),
+        ("same.mp3", &["tone.mp3", "tone.mp3"], "MP3", 88_200, 4_000),
+        (
+            "tagged.mp3",
+            &["tone.mp3", "tagged.mp3"],
+            "MP3",
+            88_200,
+            4_000,
+        ),
+        (
+            "mono_first.mp3",
+            &["tone_mono.mp3", "tone.mp3"],
+            "MP3",
+            88_200,
+            4_000,
+        ),
+    ];
+    for (name, parts, codec, frames, slack) in cases {
+        let path = joined(&dir, name, parts);
+        let limits = DecodeLimits::default();
+        let t = decode_file(&path, RATE, &limits, &NoProgress)
+            .unwrap_or_else(|e| panic!("{name}: {e} ({:?})", e.detail()));
+        assert_eq!(t.info.codec, codec, "{name}");
+        let n = t.audio.len();
+        assert!(
+            n >= frames && n <= frames + slack,
+            "{name}: {n} frames, expected {frames}..={}",
+            frames + slack
+        );
+        assert!(
+            (t.info.duration_sec - n as f64 / 44_100.0).abs() < 1e-3,
+            "{name}: {} s",
+            t.info.duration_sec
+        );
+        // The last part is really there.
+        let last = &t.audio.right[n - 40_000..];
+        let level = tone_amplitude(last, 880.0, RATE, 4_000);
+        assert!(
+            (level - 0.5).abs() < 0.04,
+            "{name}: level {level} at the end"
+        );
+
+        // Decoding straight to a file gives the same audio.
+        let wav = dir.path().join("out.wav");
+        decode_to_wav(&path, &wav, RATE, &limits, false, &NoProgress).unwrap();
+        let from_wav = decode_file(&wav, RATE, &limits, &NoProgress).unwrap();
+        assert!(from_wav.audio == t.audio, "{name}: decode_to_wav differs");
+
+        // The length limit is for all parts together.
+        let limits = DecodeLimits {
+            max_duration_sec: 1,
+            ..limits
+        };
+        let e = decode_file(&path, RATE, &limits, &NoProgress).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::UnsupportedFormat, "{name}");
+        assert!(e.message().contains("longer than"), "{name}: {e}");
+    }
+}
+
+#[test]
+fn what_follows_an_mp3_is_only_played_if_it_is_audio() {
+    let dir = Scratch::new("mp3tail");
+    let tone = std::fs::read(fixture("audio/tone.mp3")).unwrap();
+    let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+    let junk: Vec<u8> = (0..500_000).map(|_| rng.next() as u8).collect();
+    // The start of another MP3, too short to be anything on purpose.
+    let scrap = tone[..3_000].to_vec();
+    for (name, tail) in [("junk.mp3", junk), ("scrap.mp3", scrap)] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, [tone.clone(), tail].concat()).unwrap();
+        let t = decode_file(&path, RATE, &DecodeLimits::default(), &NoProgress).unwrap();
+        assert_eq!(t.audio.len(), 44_100, "{name}");
+    }
+}
+
+/// Decodes `bytes` and returns the codec name, or the message of the
+/// `unsupported_format` error.
+fn codec_or_refusal(dir: &Scratch, name: &str, bytes: &[u8]) -> Result<String, String> {
+    let path = dir.path().join(name);
+    std::fs::write(&path, bytes).unwrap();
+    match decode_file(&path, RATE, &DecodeLimits::default(), &NoProgress) {
+        Ok(track) => Ok(track.info.codec),
+        Err(e) => {
+            assert_eq!(e.code(), ErrorCode::UnsupportedFormat, "{name}: {e}");
+            Err(e.message().to_string())
+        }
+    }
+}
+
+/// `tone.m4a` with another decoder configuration in place of its own.
+fn m4a_with_config(config: [u8; 5]) -> Vec<u8> {
+    let mut bytes = std::fs::read(fixture("audio/tone.m4a")).unwrap();
+    // AAC LC, 44.1 kHz, stereo, and an extension that says "no SBR".
+    let own = [0x12, 0x10, 0x56, 0xE5, 0x00];
+    let at = bytes.windows(5).position(|w| w == own).unwrap();
+    bytes[at..at + 5].copy_from_slice(&config);
+    bytes
+}
+
+#[test]
+fn he_aac_is_named_as_such() {
+    let dir = Scratch::new("heaac");
+    // The extension says that there is SBR data for 44.1 kHz.
+    let bytes = m4a_with_config([0x12, 0x10, 0x56, 0xE5, 0xA0]);
+    let codec = codec_or_refusal(&dir, "he.m4a", &bytes);
+    assert_eq!(codec.as_deref(), Ok("HE-AAC"));
+}
+
+#[test]
+fn unreadable_audio_gets_a_message_of_its_own() {
+    let dir = Scratch::new("unreadable");
+    let refusal = |name: &str, bytes: &[u8]| codec_or_refusal(&dir, name, bytes).unwrap_err();
+
+    // SBR as the object type, which Symphonia does not take.
+    let message = refusal("he.m4a", &m4a_with_config([0x2A, 0x12, 0x08, 0x00, 0x00]));
+    assert!(message.contains("HE-AAC"), "{message}");
+
+    // Six channels instead of two in every ADTS header.
+    let mut aac = std::fs::read(fixture("audio/tone.aac")).unwrap();
+    let mut at = 0;
+    while at + 7 <= aac.len() {
+        aac[at + 2] |= 1;
+        let length = usize::from(aac[at + 3] & 3) << 11
+            | usize::from(aac[at + 4]) << 3
+            | usize::from(aac[at + 5]) >> 5;
+        at += length;
+    }
+    let message = refusal("surround.aac", &aac);
+    assert!(message.contains("surround sound in AAC"), "{message}");
+
+    // Compressed audio in a WAV: MP3, which the WAV reader refuses, and IMA
+    // ADPCM, which it lets through although there is no decoder for it.
+    let mut wav = std::fs::read(fixture("audio/tone_s16.wav")).unwrap();
+    assert_eq!(wav[20..22], [1, 0], "the format tag");
+    wav[20] = 0x55;
+    let message = refusal("mp3.wav", &wav);
+    assert!(message.contains("Convert it to"), "{message}");
+
+    let mut wav = b"RIFF\x28\x08\0\0WAVEfmt \x14\0\0\0".to_vec();
+    wav.extend([0x11, 0, 2, 0]); // IMA ADPCM, stereo
+    wav.extend(44_100u32.to_le_bytes());
+    wav.extend(44_359u32.to_le_bytes()); // bytes per second
+    wav.extend(2_048u16.to_le_bytes()); // bytes per block
+    wav.extend([4, 0, 2, 0]); // bits per sample, two bytes more
+    wav.extend(2_041u16.to_le_bytes()); // frames per block
+    wav.extend(b"data\0\x08\0\0");
+    wav.extend([0; 2_048]);
+    let message = refusal("adpcm.wav", &wav);
+    assert!(message.contains("Convert it to"), "{message}");
+
+    // The interface has its own text for this one and looks for it.
+    let message = refusal("notes.mp3", b"just some notes, not a song");
+    assert_eq!(message, "SplitSound cannot read this kind of file");
 }
 
 #[test]

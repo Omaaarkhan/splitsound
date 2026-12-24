@@ -1,4 +1,5 @@
 import { createMockBackend, type MockBackend, type MockScene } from "./backend";
+import { MOCK_EXPORT_DIRS } from "./fixtures";
 import { MOCK_NOW_MS, setFixedNowMs } from "../../utils/clock";
 
 const VALID_SCENES = new Set<MockScene>([
@@ -14,6 +15,8 @@ const VALID_SCENES = new Set<MockScene>([
   "ready-solo",
   "loop",
   "export",
+  "export-mix",
+  "split-again",
   "settings",
   "update",
   "error",
@@ -39,6 +42,12 @@ export function getMockBackend(): MockBackend {
     singleton = createMockBackend({ scene });
   }
   return singleton;
+}
+
+/** Stands in for the folder dialog: each call picks the next folder. */
+export function pickMockDirectory(current: string | null): string {
+  const index = MOCK_EXPORT_DIRS.findIndex((dir) => dir === current);
+  return MOCK_EXPORT_DIRS[(index + 1) % MOCK_EXPORT_DIRS.length];
 }
 
 export type { MockBackend, MockScene };

@@ -14,11 +14,20 @@ export function ConsentPanel({ request, onCancel, onAccept, onSplitWithout }: Co
   const sizeText = formatBytes(request.model.downloadBytes);
   const termsText =
     request.model.terms ??
-    "This model has additional licence terms. Review them before downloading.";
+    "This model has additional licence terms. Review them before you use it.";
+
+  let title = "Guitar and piano need one more model";
+  let acceptLabel = `Download from ${request.model.source}`;
+  if (request.kind === "split") {
+    acceptLabel = `Download from ${request.model.source} and split`;
+  } else if (request.kind === "import") {
+    title = "The guitar and piano model has its own terms";
+    acceptLabel = "Accept and add the files";
+  }
 
   return (
     <DialogPanel
-      title="Guitar and piano need one more model"
+      title={title}
       size="wide"
       onClose={onCancel}
       footer={
@@ -32,16 +41,16 @@ export function ConsentPanel({ request, onCancel, onAccept, onSplitWithout }: Co
             </button>
           ) : null}
           <button type="button" className="primary-btn" onClick={onAccept}>
-            {request.kind === "split"
-              ? `Download from ${request.model.source} and split`
-              : `Download from ${request.model.source}`}
+            {acceptLabel}
           </button>
         </div>
       }
     >
       <div className="consent-body">
         <p>{termsText}</p>
-        <p className="consent-body__size">It is a {sizeText} download.</p>
+        {request.kind === "import" ? null : (
+          <p className="consent-body__size">It is a {sizeText} download.</p>
+        )}
       </div>
     </DialogPanel>
   );

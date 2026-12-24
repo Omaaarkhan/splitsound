@@ -1,21 +1,15 @@
 import { useMemo, useState } from "react";
 import type { ModelStatus, Quality, Settings, UpdateInfo } from "../ipc/contract";
-import { invoke } from "../ipc/client";
 import { pickAnyFiles } from "../ipc/platform";
 import { useStore } from "../stores/createStore";
-import { checkForUpdatesManually, startInstallUpdate } from "../stores/index";
+import { checkForUpdatesManually, importModelFiles, startInstallUpdate } from "../stores/index";
 import { cancelModelDownloads, modelsStore, removeModel } from "../stores/modelsStore";
 import { settingsStore, updateSettings } from "../stores/settingsStore";
-import { showNotice } from "../stores/uiStore";
-import { formatIpcError } from "../utils/errors";
-import {
-  QUALITY_LABEL,
-  formatBytes,
-  formatImportedModelsNotice,
-  formatModelMeta,
-} from "../utils/format";
+import { reportErrors } from "../stores/uiStore";
+import { QUALITY_LABEL, formatBytes, formatModelMeta } from "../utils/format";
 import { Checkbox } from "../components/primitives/Checkbox";
 import { DialogPanel } from "../components/primitives/DialogPanel";
+import { RadioGroup } from "../components/primitives/RadioGroup";
 import { SelectMenu, type SelectOption } from "../components/primitives/SelectMenu";
 import { tip } from "../components/primitives/Tooltip";
 import "./SettingsPanel.css";
@@ -33,6 +27,10 @@ const ACCEL_OPTIONS: readonly { value: Settings["acceleration"]; label: string }
   { value: "gpu", label: "Always" },
 ];
 
+function changeSettings(patch: Partial<Settings>): void {
+  reportErrors(updateSettings(patch));
+}
+
 export function SettingsPanel({
   onClose,
   onDownloadModel,
@@ -40,7 +38,7 @@ export function SettingsPanel({
   onOpenLicenses,
 }: SettingsPanelProps) {
   const { settings, appInfo } = useStore(settingsStore);
-  const { models } = useStore(modelsStore);
+  const { models, waitingIds } = useStore(modelsStore);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateResult, setUpdateResult] = useState<
     { status: "up-to-date" } | { status: "available"; update: UpdateInfo } | null
@@ -75,15 +73,7 @@ export function SettingsPanel({
 
   const handleAddModelFiles = async () => {
     const paths = await pickAnyFiles();
-    if (paths.length === 0) return;
-    try {
-      const recognised = await invoke("import_model_files", { paths });
-      showNotice(formatImportedModelsNotice(recognised.length), {
-        tone: recognised.length === 0 ? "error" : "info",
-      });
-    } catch (err) {
-      showNotice(formatIpcError(err), { tone: "error" });
-    }
+    await importModelFiles(paths);
   };
 
   return (
@@ -105,7 +95,7 @@ export function SettingsPanel({
             <div className="settings-row__label">
               <span className="settings-row__name">Default quality</span>
             </div>
-            <div className="settings-switch" role="radiogroup" aria-label="Default quality">
+            <RadioGroup className="settings-switch" label="Default quality">
               {(["fast", "best", "studio"] as Quality[]).map((q) => {
                 const active = settings.defaultQuality === q;
                 const title =
@@ -123,12 +113,13 @@ export function SettingsPanel({
                     type="button"
                     role="radio"
                     aria-checked={active}
+                    tabIndex={active ? 0 : -1}
                     className={
                       active
                         ? "console-key console-key--compact console-key--selected"
                         : "console-key console-key--compact"
                     }
-                    onClick={() => void updateSettings({ defaultQuality: q })}
+                    onClick={() => changeSettings({ defaultQuality: q })}
                     {...tip(title, {
                       detail,
                       placement: "top",
@@ -138,7 +129,7 @@ export function SettingsPanel({
                   </button>
                 );
               })}
-            </div>
+            </RadioGroup>
           </div>
 
           {appInfo.gpu.available ? (
@@ -156,11 +147,7 @@ export function SettingsPanel({
                   <span className="settings-row__sub">{appInfo.gpu.name}</span>
                 ) : null}
               </div>
-              <div
-                className="settings-switch"
-                role="radiogroup"
-                aria-label="Use the graphics processor"
-              >
+              <RadioGroup className="settings-switch" label="Use the graphics processor">
                 {ACCEL_OPTIONS.map((opt) => {
                   const active = settings.acceleration === opt.value;
                   return (
@@ -169,18 +156,19 @@ export function SettingsPanel({
                       type="button"
                       role="radio"
                       aria-checked={active}
+                      tabIndex={active ? 0 : -1}
                       className={
                         active
                           ? "console-key console-key--compact console-key--selected"
                           : "console-key console-key--compact"
                       }
-                      onClick={() => void updateSettings({ acceleration: opt.value })}
+                      onClick={() => changeSettings({ acceleration: opt.value })}
                     >
                       {opt.label}
                     </button>
                   );
                 })}
-              </div>
+              </RadioGroup>
             </div>
           ) : null}
 
@@ -199,7 +187,7 @@ export function SettingsPanel({
               label="Processor threads"
               value={settings.threads}
               options={threadOptions}
-              onChange={(threads) => void updateSettings({ threads })}
+              onChange={(threads) => changeSettings({ threads })}
             />
           </div>
         </section>
@@ -208,7 +196,9 @@ export function SettingsPanel({
           <h3 className="settings-section__title">Models</h3>
           <ul className="model-list">
             {models.map((model) => {
-              const isDownloading = model.downloadProgress !== null;
+              // A model that waits its turn is already listed with a progress of 0.
+              const isWaiting = waitingIds.includes(model.id);
+              const isDownloading = !isWaiting && model.downloadProgress !== null;
               const pct = isDownloading ? Math.round((model.downloadProgress ?? 0) * 100) : 0;
               return (
                 <li key={model.id} className="model-row">
@@ -224,13 +214,13 @@ export function SettingsPanel({
                   </div>
 
                   <div className="model-row__action">
-                    {isDownloading ? (
+                    {isDownloading || isWaiting ? (
                       <div className="model-row__prog">
-                        <span className="model-row__pct">{pct}%</span>
+                        <span className="model-row__pct">{isWaiting ? "Waiting" : `${pct}%`}</span>
                         <button
                           type="button"
                           className="console-key console-key--compact"
-                          onClick={() => void cancelModelDownloads()}
+                          onClick={() => reportErrors(cancelModelDownloads())}
                         >
                           Cancel
                         </button>
@@ -239,7 +229,7 @@ export function SettingsPanel({
                       <button
                         type="button"
                         className="console-key console-key--compact"
-                        onClick={() => void removeModel(model.id)}
+                        onClick={() => reportErrors(removeModel(model.id))}
                       >
                         Remove
                       </button>
@@ -264,7 +254,7 @@ export function SettingsPanel({
             <button
               type="button"
               className="console-key console-key--compact"
-              onClick={() => void handleAddModelFiles()}
+              onClick={() => reportErrors(handleAddModelFiles())}
               {...tip("Import models offline", {
                 detail:
                   "Install verified model files you downloaded manually. Every file is checked by SHA-256.",
@@ -306,7 +296,7 @@ export function SettingsPanel({
                 <span className="settings-row__name">Version {appInfo.version}</span>
                 <Checkbox
                   checked={settings.checkForUpdates}
-                  onChange={(checkForUpdates) => void updateSettings({ checkForUpdates })}
+                  onChange={(checkForUpdates) => changeSettings({ checkForUpdates })}
                 >
                   Check automatically
                 </Checkbox>

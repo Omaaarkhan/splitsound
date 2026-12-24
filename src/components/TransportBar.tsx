@@ -11,6 +11,7 @@ import {
   togglePlayback,
 } from "../stores/playbackStore";
 import { settingsStore } from "../stores/settingsStore";
+import { reportErrors } from "../stores/uiStore";
 import { formatDb, formatTime, formatTimeTenths } from "../utils/format";
 import { Fader } from "./primitives/Fader";
 import { formatModShortcut, tip } from "./primitives/Tooltip";
@@ -18,11 +19,14 @@ import "./TransportBar.css";
 
 interface TransportBarProps {
   session: Session;
+  /** Left out while the split choices are shown: "Split again" is the bright key there. */
+  showExport: boolean;
   onOpenExport: () => void;
 }
 
 export const TransportBar = memo(function TransportBar({
   session,
+  showExport,
   onOpenExport,
 }: TransportBarProps) {
   const { playing, sessionId, playbackDurationSec, loop, source, masterGainDb } = useShallowStore(
@@ -51,7 +55,7 @@ export const TransportBar = memo(function TransportBar({
   });
 
   const handleMasterChange = useCallback((db: number) => {
-    void setMasterGain(db);
+    reportErrors(setMasterGain(db));
   }, []);
 
   useEffect(() => {
@@ -73,7 +77,7 @@ export const TransportBar = memo(function TransportBar({
         type="button"
         className="transport__play"
         aria-label={playing ? "Pause" : "Play"}
-        onClick={() => void togglePlayback()}
+        onClick={() => reportErrors(togglePlayback())}
         {...tip(playing ? "Pause" : "Play", {
           detail: "Left and Right arrows jump 5 seconds. Home jumps to the start.",
           shortcut: "Space",
@@ -113,10 +117,10 @@ export const TransportBar = memo(function TransportBar({
         type="button"
         className={loop ? "console-key console-key--selected" : "console-key"}
         aria-pressed={loop !== null}
-        onClick={() => void toggleLoop()}
+        onClick={() => reportErrors(toggleLoop())}
         {...tip(loop ? "Turn off loop" : "Loop playback", {
           detail: loop
-            ? `Looping ${formatTime(loop.startSec)} to ${formatTime(loop.endSec)}. Drag handles on the timeline to resize.`
+            ? `Looping ${formatTime(loop.startSec)} to ${formatTime(loop.endSec)}. Drag its edges on the timeline to resize it, or double-click it there to clear it.`
             : "Repeats the whole song, or drag across the timeline above to loop a section.",
           placement: "top",
         })}
@@ -129,7 +133,7 @@ export const TransportBar = memo(function TransportBar({
           type="button"
           className={source === "original" ? "console-key console-key--lit" : "console-key"}
           aria-pressed={source === "original"}
-          onClick={() => void toggleHearOriginal()}
+          onClick={() => reportErrors(toggleHearOriginal())}
           {...tip(source === "original" ? "Return to stems" : "Hear original", {
             detail:
               source === "original"
@@ -154,18 +158,18 @@ export const TransportBar = memo(function TransportBar({
         />
       </div>
 
-      {isReady ? (
+      {isReady && showExport ? (
         <button
           type="button"
           className="primary-btn"
           onClick={onOpenExport}
-          {...tip("Export stems", {
-            detail: "Save individual stems or a custom mixdown as WAV, FLAC, or MP3.",
+          {...tip("Export", {
+            detail: "Save the mix you hear, or each stem on its own, as WAV, FLAC or MP3.",
             shortcut: formatModShortcut(platform, "E"),
             placement: "top",
           })}
         >
-          Export stems
+          Export
         </button>
       ) : null}
     </footer>

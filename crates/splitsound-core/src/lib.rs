@@ -4,6 +4,7 @@ pub mod analyze;
 pub mod audio;
 pub mod checkpoint;
 pub mod decode;
+mod download;
 pub mod engine;
 pub mod error;
 pub mod export;

@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Instant;
 
 use crate::util::{CancelToken, lock};
 
@@ -140,6 +141,11 @@ impl<J: Job> Worker<J> {
         }
     }
 
+    /// Removes every queued job. The running one carries on.
+    pub fn take_pending(&self) -> Vec<J> {
+        lock(&self.inner.state).pending.drain(..).collect()
+    }
+
     /// Removes every queued job and cancels the running job, if any.
     pub fn cancel_all(&self) -> Vec<J> {
         let mut st = lock(&self.inner.state);
@@ -155,6 +161,12 @@ impl<J: Job> Worker<J> {
         let st = lock(&self.inner.state);
         st.pending.iter().any(|j| j.key() == key)
             || st.running.as_ref().is_some_and(|(k, _)| k == key)
+    }
+
+    /// True if any job is queued or running.
+    pub fn is_busy(&self) -> bool {
+        let st = lock(&self.inner.state);
+        !st.pending.is_empty() || st.running.is_some()
     }
 
     pub fn is_running(&self, key: &str) -> bool {
@@ -183,8 +195,8 @@ impl<J: Job> Worker<J> {
         true
     }
 
-    /// Cancels everything and stops the thread.
-    pub fn shutdown(&self) {
+    /// Cancels everything and tells the thread to stop, without waiting.
+    pub fn signal_shutdown(&self) {
         {
             let mut st = lock(&self.inner.state);
             st.shutdown = true;
@@ -194,6 +206,37 @@ impl<J: Job> Worker<J> {
             }
         }
         self.inner.cv.notify_all();
+    }
+
+    /// Like [`Worker::shutdown`], but gives up at `deadline`: a job that is
+    /// still running then is left behind. Returns whether the thread stopped.
+    pub fn shutdown_by(&self, deadline: Instant) -> bool {
+        self.signal_shutdown();
+        let mut st = lock(&self.inner.state);
+        while let Some((key, _)) = &st.running {
+            let now = Instant::now();
+            if now >= deadline {
+                log::warn!("job {key} did not stop in time; leaving it behind");
+                drop(st);
+                // Forget the handle, so that dropping the worker won't wait.
+                lock(&self.thread).take();
+                return false;
+            }
+            st = self
+                .inner
+                .cv
+                .wait_timeout(st, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        drop(st);
+        self.shutdown();
+        true
+    }
+
+    /// Cancels everything and stops the thread.
+    pub fn shutdown(&self) {
+        self.signal_shutdown();
         if let Some(t) = lock(&self.thread).take() {
             // The last owner may be the worker itself (it upgrades a weak
             // reference while running a job); never join from inside.
@@ -207,6 +250,89 @@ impl<J: Job> Worker<J> {
 impl<J: Job> Drop for Worker<J> {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[derive(Default)]
+struct TaskSetState {
+    tokens: Vec<CancelToken>,
+    closed: bool,
+}
+
+/// Cancellable work that runs on threads of its callers rather than on a
+/// [`Worker`], or as one part of a worker's job.
+#[derive(Default)]
+pub struct TaskSet {
+    state: Mutex<TaskSetState>,
+    cv: Condvar,
+}
+
+/// A task in a [`TaskSet`], until dropped.
+pub struct Task<'a> {
+    set: &'a TaskSet,
+    token: CancelToken,
+}
+
+impl Task<'_> {
+    pub fn token(&self) -> &CancelToken {
+        &self.token
+    }
+}
+
+impl Drop for Task<'_> {
+    fn drop(&mut self) {
+        lock(&self.set.state)
+            .tokens
+            .retain(|t| !t.same(&self.token));
+        self.set.cv.notify_all();
+    }
+}
+
+impl TaskSet {
+    /// Registers a task. Its token is also cancelled when `job` is.
+    pub fn enter(&self, job: &CancelToken) -> Task<'_> {
+        let token = job.child();
+        let mut st = lock(&self.state);
+        if st.closed {
+            token.cancel();
+        }
+        st.tokens.push(token.clone());
+        Task { set: self, token }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        !lock(&self.state).tokens.is_empty()
+    }
+
+    /// Cancels the tasks registered now. Later ones are not affected.
+    pub fn cancel_all(&self) {
+        for token in &lock(&self.state).tokens {
+            token.cancel();
+        }
+    }
+
+    /// Cancels every task, now and from now on.
+    pub fn close(&self) {
+        lock(&self.state).closed = true;
+        self.cancel_all();
+    }
+
+    /// Waits until every task has ended. Returns false if some are still
+    /// running at `deadline`.
+    pub fn wait_until_idle(&self, deadline: Instant) -> bool {
+        let mut st = lock(&self.state);
+        while !st.tokens.is_empty() {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            st = self
+                .cv
+                .wait_timeout(st, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        true
     }
 }
 
@@ -278,5 +404,47 @@ mod tests {
         assert!(w.wait_until_stopped("slow", Duration::from_secs(2)));
         assert!(!w.contains("q1") && !w.contains("q2"));
         w.shutdown();
+    }
+
+    #[test]
+    fn shutdown_by_leaves_a_stuck_job_behind() {
+        let (release, released) = mpsc::channel::<()>();
+        let w = Worker::<String>::start(
+            "test-stuck",
+            move |_, _| {
+                let _ = released.recv();
+            },
+            |_, _| {},
+        );
+        w.push("stuck".into());
+        while !w.is_running("stuck") {
+            thread::sleep(Duration::from_millis(2));
+        }
+        let started = Instant::now();
+        assert!(!w.shutdown_by(started + Duration::from_millis(100)));
+        // Dropping the worker doesn't wait for the job either.
+        drop(w);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(release);
+    }
+
+    #[test]
+    fn task_set_cancels_registered_tasks_and_waits_for_them() {
+        let set = TaskSet::default();
+        let job = CancelToken::new();
+        let first = set.enter(&job);
+        assert!(set.is_busy());
+        set.cancel_all();
+        assert!(first.token().is_cancelled());
+        assert!(!job.is_cancelled(), "the rest of the job carries on");
+        assert!(!set.wait_until_idle(Instant::now() + Duration::from_millis(20)));
+        drop(first);
+        assert!(set.wait_until_idle(Instant::now()));
+
+        let second = set.enter(&job);
+        assert!(!second.token().is_cancelled(), "a new task starts afresh");
+        set.close();
+        assert!(second.token().is_cancelled());
+        assert!(set.enter(&job).token().is_cancelled());
     }
 }

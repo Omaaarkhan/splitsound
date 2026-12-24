@@ -39,6 +39,7 @@ const COMMANDS: &[&str] = &[
     "playback_set_source",
     "playback_set_loop",
     "export_stems",
+    "cancel_export",
     "prepare_drag",
     "list_models",
     "download_models",

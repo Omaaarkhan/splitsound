@@ -4,6 +4,12 @@
   gap: 18px;
 }
 
+.export-content {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+}
+
 .export-group {
   display: flex;
   flex-direction: column;
@@ -30,7 +36,7 @@
   gap: 12px;
 }
 
-.export-stem-row__absent {
+.export-stem-row__note {
   font-size: var(--text-sm);
   color: var(--ink-2);
 }
@@ -58,9 +64,15 @@
   background: var(--plate-lo);
   color: var(--ink-2);
   font-size: var(--text-sm);
-  display: flex;
-  align-items: center;
+  line-height: 28px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.export-note {
+  font-size: var(--text-sm);
+  color: var(--ink-2);
+  line-height: 1.45;
+  max-width: 58ch;
 }

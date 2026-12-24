@@ -12,7 +12,12 @@ import {
   formatTime,
 } from "../utils/format";
 import { STEM_CSS_VAR } from "../utils/stems";
-import { drawWaveform, resolveCssColor, type DecodedPeaks } from "../utils/waveform";
+import {
+  drawWaveform,
+  resolveCssColor,
+  subscribePixelRatio,
+  type DecodedPeaks,
+} from "../utils/waveform";
 import { TapeSlivers } from "../components/primitives/TapeSlivers";
 import { formatModShortcut, tip } from "../components/primitives/Tooltip";
 import "./HomeView.css";
@@ -233,7 +238,11 @@ const HomeIllustration = memo(function HomeIllustration({
     paint();
     const ro = new ResizeObserver(paint);
     ro.observe(canvas);
-    return () => ro.disconnect();
+    const unsubPixelRatio = subscribePixelRatio(paint);
+    return () => {
+      ro.disconnect();
+      unsubPixelRatio();
+    };
   }, [draggingFiles, peaksMap]);
 
   return (

@@ -128,7 +128,13 @@ async fn start_drag<R: Runtime>(
 /// `drag:allow-start-drag` permission.
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new("drag")
-        .invoke_handler(tauri::generate_handler![start_drag])
+        // Without the attribute, packaged builds take `start_drag` for an app
+        // command that no capability allows and leave it out
+        // (`removeUnusedCommands`).
+        .invoke_handler(tauri::generate_handler![
+            #![plugin(drag)]
+            start_drag
+        ])
         .build()
 }
 

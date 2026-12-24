@@ -17,9 +17,10 @@ use std::path::Path;
 pub enum ErrorCode {
     /// The input file does not exist or cannot be opened.
     FileNotFound,
-    /// The file is not a format (or uses a codec) the engine can read or write.
+    /// The file is not a format (or uses a codec) the engine can read or write,
+    /// or it is longer or has more channels than the engine accepts.
     UnsupportedFormat,
-    /// The file is a supported format but is corrupt, truncated or too large.
+    /// The file is a supported format but is corrupt or truncated.
     DecodeFailed,
     /// A model needed for the operation is not installed (or failed its
     /// integrity check).
