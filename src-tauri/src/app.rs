@@ -36,10 +36,12 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 const MAX_QUEUED_DOWNLOADS: usize = 32;
 /// How long deleting a song waits for its split, and then for its scan, to stop.
 const REMOVE_WAIT: Duration = Duration::from_secs(15);
-/// Age after which another session's cached drag-out copies are pruned.
-/// Kept long enough that DAWs holding live file references to dragged stems
-/// during a working session are not disrupted.
-const DRAG_STALE_AFTER: Duration = Duration::from_secs(4 * 60 * 60);
+/// Age after which a drag-out copy that nobody dragged again is deleted. A
+/// music program may refer to the copy instead of taking its own, so it has
+/// to outlive the app and the project the user is working on.
+const DRAG_STALE_AFTER: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// Folders in the cache that are only waiting to be deleted.
+const TRASH_PREFIXES: [&str; 3] = [".stems-trash-", ".lib-gc-", ".drag-trash-"];
 
 /// Folders the app owns.
 #[derive(Debug, Clone)]
@@ -52,7 +54,8 @@ pub struct AppPaths {
     pub library_dir: PathBuf,
     /// `<data>/models`
     pub models_dir: PathBuf,
-    /// `<cache>/drag`, emptied on every start.
+    /// `<data>/dragged/<session id>/<split>/`: copies of stems with readable
+    /// names, made for dragging them out. Kept until the song is deleted.
     pub drag_dir: PathBuf,
     /// `<cache>/engine`
     pub engine_cache_dir: PathBuf,
@@ -70,7 +73,7 @@ impl AppPaths {
         AppPaths {
             library_dir: data_dir.join("library"),
             models_dir: data_dir.join("models"),
-            drag_dir: cache_dir.join("drag"),
+            drag_dir: data_dir.join("dragged"),
             engine_cache_dir: cache_dir.join("engine"),
             settings_file: config_dir.join("settings.json"),
             data_dir,
@@ -90,24 +93,27 @@ impl AppPaths {
         )
     }
 
-    /// Creates the folders and empties the drag folder asynchronously.
+    /// Where earlier versions kept drag copies. The system may empty the
+    /// cache at any time, so they are in the data folder now.
+    fn old_drag_dir(&self) -> PathBuf {
+        self.cache_dir.join("drag")
+    }
+
+    /// Creates the folders, and deletes what an earlier run was still
+    /// deleting when it ended, on a background thread.
     pub fn prepare(&self) -> io::Result<()> {
-        if self.drag_dir.exists() {
-            let trash = self
-                .drag_dir
-                .with_file_name(format!(".drag-trash-{}", &util::new_session_id()[..8]));
-            match util::rename_retry(&self.drag_dir, &trash) {
-                Ok(()) => {
-                    let _ = std::thread::Builder::new()
-                        .name("splitsound-drag-gc".into())
-                        .spawn(move || {
-                            let _ = util::remove_dir_all_retry(&trash);
-                        });
-                }
-                Err(_) => {
-                    util::remove_dir_all_retry(&self.drag_dir)?;
-                }
-            }
+        // Listed before anything of this run can be among them.
+        let trash = self.leftover_trash();
+        if !trash.is_empty() {
+            let _ = std::thread::Builder::new()
+                .name("splitsound-trash-gc".into())
+                .spawn(move || {
+                    for dir in trash {
+                        if let Err(e) = util::remove_dir_all_retry(&dir) {
+                            log::warn!("couldn't remove {}: {e}", dir.display());
+                        }
+                    }
+                });
         }
         for d in [
             &self.data_dir,
@@ -120,6 +126,22 @@ impl AppPaths {
             fs::create_dir_all(d)?;
         }
         Ok(())
+    }
+
+    fn leftover_trash(&self) -> Vec<PathBuf> {
+        let Ok(entries) = fs::read_dir(&self.cache_dir) else {
+            return Vec::new();
+        };
+        let mut trash = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if TRASH_PREFIXES.iter().any(|p| name.starts_with(p))
+                && entry.file_type().is_ok_and(|t| t.is_dir())
+            {
+                trash.push(entry.path());
+            }
+        }
+        trash
     }
 }
 
@@ -202,34 +224,16 @@ impl Drop for RemovingGuard<'_> {
     }
 }
 
-/// Per-process drag cache generations so a re-split always writes new drag
-/// copies into a fresh subdirectory even if an earlier drag file could not be
-/// deleted (e.g. a DAW sharing lock on Windows).
-struct DragCopyState {
-    nonce: String,
-    generations: HashMap<String, u64>,
-}
-
-impl DragCopyState {
-    fn new() -> Self {
-        Self {
-            nonce: util::new_session_id()[..8].to_string(),
-            generations: HashMap::new(),
-        }
-    }
-
-    fn generation_dir_name(&self, id: &str) -> String {
-        let generation = self.generations.get(id).copied().unwrap_or(0);
-        format!("{}-{generation}", self.nonce)
-    }
-
-    fn bump(&mut self, id: &str) {
-        let entry = self.generations.entry(id.to_string()).or_insert(0);
-        *entry = entry.saturating_add(1);
-    }
-
-    fn forget(&mut self, id: &str) {
-        self.generations.remove(id);
+/// Name of the folder for the drag copies of a session's current split. A
+/// new split gets a new one, so copies dragged earlier keep their audio even
+/// while a music program uses them.
+fn drag_generation(s: &Session) -> String {
+    let finished_at = s.split.as_ref().map_or("", |split| &split.finished_at);
+    let digits: String = finished_at.chars().filter(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        "0".into()
+    } else {
+        digits
     }
 }
 
@@ -284,9 +288,6 @@ pub struct AppCore {
     /// Serializes concurrent `prepare_drag` calls; never acquired by
     /// `split_inner` or `remove_session`.
     drag_prepare: Mutex<()>,
-    /// Per-session drag cache generations (microsecond critical sections only;
-    /// never held across filesystem I/O or waits).
-    drag_state: Mutex<DragCopyState>,
     session_locks: SessionLocks,
     removing: Mutex<HashSet<String>>,
     downloads: Worker<DownloadJob>,
@@ -552,7 +553,6 @@ impl AppCore {
                 active_exports: TaskSet::default(),
                 default_export_dir: opts.default_export_dir,
                 drag_prepare: Mutex::new(()),
-                drag_state: Mutex::new(DragCopyState::new()),
                 session_locks: SessionLocks::default(),
                 removing: Mutex::new(HashSet::new()),
                 downloads,
@@ -569,6 +569,10 @@ impl AppCore {
             for id in report.pending_scans {
                 core.scans.push(id);
             }
+            let core_bg = Arc::clone(&core);
+            let _ = std::thread::Builder::new()
+                .name("splitsound-drag-gc".into())
+                .spawn(move || core_bg.prune_drag_copies());
         } else {
             let core_bg = Arc::clone(&core);
             let _ = std::thread::Builder::new()
@@ -585,6 +589,7 @@ impl AppCore {
                                 core_bg.scans.push(id);
                             }
                             core_bg.library_changed();
+                            core_bg.prune_drag_copies();
                         }
                         Err(e) => log::error!("library: background hydration failed: {e}"),
                     },
@@ -797,14 +802,13 @@ impl AppCore {
         // `playback_load`, `prepare_drag`, `export_stems`) to drop all file
         // handles and memory mappings for this session, and prevent new ones
         // from opening while we unload and remove the folder. Lock order:
-        // `session_lock` -> `drag_state` -> `handed_out` (never takes
+        // `session_lock` -> `handed_out` (never takes
         // `drag_prepare`, and disk cleanup of `drag_dir/<id>` runs unlocked
         // afterwards so a Windows retry never stalls unrelated drags).
         let session_lock = self.session_locks.get(id);
         let _write = write_lock(&session_lock);
         self.player.unload_if(id)?;
         self.library.remove(id)?;
-        lock(&self.drag_state).forget(id);
         self.revoke_drag_paths_for(id);
         drop(_write);
         self.session_locks.forget(id);
@@ -1404,7 +1408,7 @@ impl AppCore {
         // Serialize against in-flight stem readers (`get_peaks`, `prepare_drag`,
         // `export_stems`, `playback_load`) and synchronously drop any existing
         // stem mappings from the player before renaming `stems/`. Lock order:
-        // `session_lock` -> `drag_state` -> `handed_out` (never takes
+        // `session_lock` -> `handed_out` (never takes
         // `drag_prepare`, so unrelated sessions can drag concurrently).
         let session = {
             let session_lock = self.session_locks.get(id);
@@ -1503,13 +1507,11 @@ impl AppCore {
                     return Err(e);
                 }
             };
-            // Only after commit succeeds: advance the drag generation and
-            // revoke prior-generation authorization while still holding
-            // `session_lock`. Prior generation files stay on disk until they
-            // age past `DRAG_STALE_AFTER` (or app restart) so DAWs referencing
-            // recently dragged stems by path are not broken and commit never
-            // stalls on a Windows file lock.
-            lock(&self.drag_state).bump(id);
+            // Only after commit succeeds: revoke prior-generation drag copies
+            // while still holding `session_lock`. The files stay on disk
+            // until they age past `DRAG_STALE_AFTER` so DAWs referencing
+            // dragged stems by path are not broken and commit never stalls on
+            // a Windows file lock.
             self.revoke_drag_paths_for(id);
             self.player.reattach(&session, &dir);
             session
@@ -1759,61 +1761,83 @@ impl AppCore {
         }
     }
 
-    /// Prunes other sessions' drag-out subdirectories whose directory and file
-    /// modification times are older than [`DRAG_STALE_AFTER`]. Caller must hold
-    /// `self.drag_prepare`.
-    fn prune_stale_drag_dirs(&self, keep_id: &str, now: SystemTime) {
-        let Ok(rd) = fs::read_dir(&self.paths.drag_dir) else {
+    /// Deletes the subdirectories of `dir` that were last used more than
+    /// [`DRAG_STALE_AFTER`] ago, except `keep`. Never touches files or
+    /// symlinks. Caller must hold `self.drag_prepare`.
+    fn prune_stale_drag_dirs(&self, dir: &Path, keep: &str, now: SystemTime) {
+        let Ok(rd) = fs::read_dir(dir) else {
             return;
         };
-        let keep = std::ffi::OsStr::new(keep_id);
         for entry in rd.flatten() {
-            if entry.file_name().as_os_str() == keep {
-                continue;
-            }
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if !ft.is_dir() {
-                continue;
-            }
-            let path = entry.path();
-            if !is_dir_tree_stale(&path, now, DRAG_STALE_AFTER) {
-                continue;
-            }
-            let canon = dunce_canonicalize(&path).ok();
-            // Never retry here: if a DAW holds an open handle on Windows, skip
-            // it immediately instead of blocking `drag_prepare` for a second.
-            if fs::remove_dir_all(&path).is_ok() || !path.exists() {
-                lock(&self.handed_out).retain(|p| {
-                    !p.starts_with(&path) && canon.as_ref().is_none_or(|c| !p.starts_with(c))
-                });
-            } else {
-                let candidates: Vec<PathBuf> = {
-                    let handed = lock(&self.handed_out);
-                    handed
-                        .iter()
-                        .filter(|p| {
-                            p.starts_with(&path) || canon.as_ref().is_some_and(|c| p.starts_with(c))
-                        })
-                        .cloned()
-                        .collect()
-                };
-                let missing: Vec<PathBuf> =
-                    candidates.into_iter().filter(|p| !p.exists()).collect();
-                if !missing.is_empty() {
-                    let mut handed = lock(&self.handed_out);
-                    for p in &missing {
-                        handed.remove(p);
-                    }
-                }
+            if entry.file_name().as_os_str() != keep
+                && entry.file_type().is_ok_and(|t| t.is_dir())
+                && is_dir_tree_stale(&entry.path(), now, DRAG_STALE_AFTER)
+            {
+                self.delete_drag_dir(&entry.path());
             }
         }
     }
 
+    /// Deletes a folder of drag copies and forgets the paths in it that are
+    /// gone. Caller must hold `self.drag_prepare`.
+    fn delete_drag_dir(&self, path: &Path) {
+        let canon = dunce_canonicalize(path).ok();
+        // Never retry here: if a DAW holds an open handle on Windows, skip
+        // it immediately instead of blocking `drag_prepare` for a second.
+        let _ = fs::remove_dir_all(path);
+        let candidates: Vec<PathBuf> = {
+            let handed = lock(&self.handed_out);
+            handed
+                .iter()
+                .filter(|p| p.starts_with(path) || canon.as_ref().is_some_and(|c| p.starts_with(c)))
+                .cloned()
+                .collect()
+        };
+        let missing: Vec<PathBuf> = candidates.into_iter().filter(|p| !p.exists()).collect();
+        if !missing.is_empty() {
+            let mut handed = lock(&self.handed_out);
+            for p in &missing {
+                handed.remove(p);
+            }
+        }
+    }
+
+    /// Deletes drag copies of songs that no longer exist, and those not
+    /// dragged for [`DRAG_STALE_AFTER`]. Runs once at start, in the
+    /// background, after the library has been loaded.
+    fn prune_drag_copies(&self) {
+        let now = SystemTime::now();
+        let old = self.paths.old_drag_dir();
+        for root in [&self.paths.drag_dir, &old] {
+            let Ok(rd) = fs::read_dir(root) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                // Taken for one song at a time, so a drag never waits long.
+                let _prepare = lock(&self.drag_prepare);
+                // The folder counts too: a song that couldn't be read this
+                // time may be fine the next.
+                let gone = util::is_valid_session_id(&name)
+                    && !self.library.contains(&name)
+                    && !self.paths.library_dir.join(&name).exists();
+                if gone || is_dir_tree_stale(&entry.path(), now, DRAG_STALE_AFTER) {
+                    self.delete_drag_dir(&entry.path());
+                } else {
+                    self.prune_stale_drag_dirs(&entry.path(), "", now);
+                }
+            }
+        }
+        // Only succeeds once it is empty.
+        let _ = fs::remove_dir(&old);
+    }
+
     /// Makes "Song title (Vocals).wav" copies in the drag folder.
     pub fn prepare_drag(&self, id: &str, stem_ids: &[StemId]) -> IpcResult<Vec<String>> {
-        // Lock order: `session_lock` -> `drag_prepare` -> `drag_state` -> `handed_out`.
+        // Lock order: `session_lock` -> `drag_prepare` -> `handed_out`.
         // Taking `session_lock` before `drag_prepare` ensures a drag waiting on
         // this session's re-split does not block drags for unrelated sessions.
         let session_lock = self.session_locks.get(id);
@@ -1825,36 +1849,13 @@ impl AppCore {
         fs::create_dir_all(&self.paths.drag_dir)
             .map_err(|e| IpcError::io("prepare the files", &e))?;
         let now = SystemTime::now();
-        self.prune_stale_drag_dirs(id, now);
+        self.prune_stale_drag_dirs(&self.paths.drag_dir, id, now);
         let session_drag = self.paths.drag_dir.join(id);
-        let gen_name = lock(&self.drag_state).generation_dir_name(id);
+        let gen_name = drag_generation(&s);
         let drag = session_drag.join(&gen_name);
         fs::create_dir_all(&drag).map_err(|e| IpcError::io("prepare the files", &e))?;
-        // Age-prune older split-generation folders only once past
-        // `DRAG_STALE_AFTER` so DAWs still referencing recently dragged stems
-        // keep working across re-splits. Never retries, never touches files or
-        // symlinks.
-        if let Ok(rd) = fs::read_dir(&session_drag) {
-            let keep = std::ffi::OsStr::new(&gen_name);
-            for entry in rd.flatten() {
-                if entry.file_name().as_os_str() == keep {
-                    continue;
-                }
-                if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                    let old_gen = entry.path();
-                    if !is_dir_tree_stale(&old_gen, now, DRAG_STALE_AFTER) {
-                        continue;
-                    }
-                    let canon = dunce_canonicalize(&old_gen).ok();
-                    if fs::remove_dir_all(&old_gen).is_ok() || !old_gen.exists() {
-                        lock(&self.handed_out).retain(|p| {
-                            !p.starts_with(&old_gen)
-                                && canon.as_ref().is_none_or(|c| !p.starts_with(c))
-                        });
-                    }
-                }
-            }
-        }
+        // Copies of earlier splits, once nobody has used them for a while.
+        self.prune_stale_drag_dirs(&session_drag, &gen_name, now);
         let title = sanitize_file_stem(&s.track.title);
         let mut out = Vec::with_capacity(stems.len());
         for st in &stems {
@@ -2484,7 +2485,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn set_path_mtime(path: &Path, time: SystemTime) {
+    pub(super) fn set_path_mtime(path: &Path, time: SystemTime) {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
         let dur = time
@@ -2508,7 +2509,7 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn set_path_mtime(path: &Path, time: SystemTime) {
+    pub(super) fn set_path_mtime(path: &Path, time: SystemTime) {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;

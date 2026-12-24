@@ -105,14 +105,19 @@ impl Fixture {
     fn new(hooks: Hooks) -> Self {
         let root = std::env::temp_dir().join(format!("ss-jobs-{}", util::new_session_id()));
         fs::create_dir(&root).unwrap();
-        let paths = AppPaths::under(&root);
+        let sink = Arc::new(RecordingSink::default());
+        let core = Self::start(&root, &sink, hooks);
+        Fixture { root, core, sink }
+    }
+
+    fn start(root: &Path, sink: &Arc<RecordingSink>, hooks: Hooks) -> Arc<AppCore> {
+        let paths = AppPaths::under(root);
         let config = EngineConfig {
             models_dir: paths.models_dir.clone(),
             cache_dir: paths.engine_cache_dir.clone(),
             onnxruntime: None,
         };
-        let sink = Arc::new(RecordingSink::default());
-        let core = AppCore::start(CoreOptions {
+        AppCore::start(CoreOptions {
             paths,
             engine: Ok(Arc::new(HookedEngine {
                 mock: MockEngine::with_time_scale(config, 0.0),
@@ -120,11 +125,16 @@ impl Fixture {
             })),
             events: sink.clone(),
             audio: Arc::new(|| Box::new(NoDeviceBackend) as Box<dyn AudioBackend>),
-            default_export_dir: default_export_dir([root.clone()]),
+            default_export_dir: default_export_dir([root.to_path_buf()]),
             version: "0.0.0-test".into(),
         })
-        .unwrap();
-        Fixture { root, core, sink }
+        .unwrap()
+    }
+
+    /// Quits and starts the app again on the same data.
+    fn restart(&mut self) {
+        self.core.shutdown();
+        self.core = Self::start(&self.root, &self.sink, Hooks::default());
     }
 
     fn import(&self, name: &str) -> String {
@@ -738,4 +748,62 @@ fn importing_models_installs_what_it_can_and_asks_for_consent() {
             .code,
         ErrorCode::FileNotFound
     );
+}
+
+#[test]
+fn drag_copies_survive_a_restart_until_they_are_old_or_their_song_is_gone() {
+    let mut f = Fixture::new(Hooks::default());
+    let drag = |f: &Fixture, id: &str| {
+        let paths = f.core.prepare_drag(id, &[StemId::Vocals]).unwrap();
+        PathBuf::from(&paths[0])
+    };
+    let kept = f.import("kept.wav");
+    let old = f.import("old.wav");
+    for id in [&kept, &old] {
+        f.split_and_wait(id);
+    }
+    let kept_copy = drag(&f, &kept);
+    let old_copy = drag(&f, &old);
+    let drag_dir = f.core.paths.drag_dir.clone();
+    assert!(drag_dir.starts_with(&f.core.paths.data_dir));
+
+    let long_ago = SystemTime::now() - (DRAG_STALE_AFTER + Duration::from_secs(60));
+    for path in [&old_copy, old_copy.parent().unwrap(), &drag_dir.join(&old)] {
+        super::tests::set_path_mtime(path, long_ago);
+    }
+    let orphan = drag_dir.join(util::new_session_id());
+    // Earlier versions kept the copies in the cache.
+    let cached = f.core.paths.cache_dir.join("drag");
+    let cached_orphan = cached.join(util::new_session_id());
+    for dir in [&orphan, &cached_orphan] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("song (Vocals).wav"), b"audio").unwrap();
+    }
+
+    f.restart();
+    wait_until("the clean-up", || {
+        !drag_dir.join(&old).exists() && !orphan.exists() && !cached.exists()
+    });
+    assert!(kept_copy.is_file());
+    // The same copy is used again instead of piling up new ones.
+    assert_eq!(drag(&f, &kept), kept_copy);
+
+    f.core.delete_session(&kept).unwrap();
+    assert!(!drag_dir.join(&kept).exists());
+}
+
+#[test]
+fn starting_removes_what_an_earlier_run_was_still_deleting() {
+    let mut f = Fixture::new(Hooks::default());
+    let cache = f.core.paths.cache_dir.clone();
+    let trash = [".stems-trash-1", ".lib-gc-2", ".drag-trash-3"].map(|name| cache.join(name));
+    for dir in &trash {
+        fs::create_dir_all(dir.join("stems")).unwrap();
+        fs::write(dir.join("stems").join("vocals.wav"), b"audio").unwrap();
+    }
+    let engine = cache.join("engine");
+    fs::create_dir_all(&engine).unwrap();
+    f.restart();
+    wait_until("the clean-up", || trash.iter().all(|dir| !dir.exists()));
+    assert!(engine.is_dir());
 }
