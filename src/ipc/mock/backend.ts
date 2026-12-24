@@ -611,8 +611,7 @@ export function createMockBackend(opts: MockBackendOptions = {}): MockBackend {
     steps.push({ stage: "writing", label: "Saving stems", durationMs: 340 });
 
     const stepCount = steps.length;
-    const totalEstSec =
-      options.quality === "studio" ? 420 : options.quality === "best" ? 210 : 42;
+    const totalEstSec = options.quality === "studio" ? 420 : options.quality === "best" ? 210 : 42;
     let missingIdx = 0;
 
     for (let idx = 0; idx < stepCount; idx++) {
@@ -730,11 +729,7 @@ export function createMockBackend(opts: MockBackendOptions = {}): MockBackend {
         return { id: st.id, gainDb: 0, muted: false, solo: false };
       });
       const source =
-        channels.length === 0
-          ? "original"
-          : oldChannels.length === 0
-            ? "stems"
-            : playback.source;
+        channels.length === 0 ? "original" : oldChannels.length === 0 ? "stems" : playback.source;
       playback = {
         ...playback,
         source,

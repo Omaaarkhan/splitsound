@@ -109,10 +109,7 @@ export async function checkForUpdatesManually(): Promise<
 export async function openSongById(sessionId: string): Promise<void> {
   try {
     const defaultQuality = settingsStore.getState().settings.defaultQuality;
-    await Promise.all([
-      openSession(sessionId, defaultQuality),
-      loadPlaybackSession(sessionId),
-    ]);
+    await Promise.all([openSession(sessionId, defaultQuality), loadPlaybackSession(sessionId)]);
   } catch (err) {
     showNotice(formatIpcError(err), { tone: "error" });
   }

@@ -127,7 +127,9 @@ async function fetchPeaksForSession(session: Session, seq: number): Promise<void
   const missing = sources.filter((source) => !(source in entry.peaks));
   if (missing.length === 0) {
     sessionStore.setState((prev) =>
-      prev.current?.id === session.id ? { ...prev, peaks: { ...entry.peaks, ...prev.peaks } } : prev,
+      prev.current?.id === session.id
+        ? { ...prev, peaks: { ...entry.peaks, ...prev.peaks } }
+        : prev,
     );
     return;
   }

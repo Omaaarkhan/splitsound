@@ -38,7 +38,8 @@ export function createInitialModels(): ModelStatus[] {
     {
       id: "melband_roformer_vocals",
       name: "Mel-Band RoFormer Vocals",
-      description: "Studio-grade vocal isolation that minimises vocal bleed into other stems; large and slow.",
+      description:
+        "Studio-grade vocal isolation that minimises vocal bleed into other stems; large and slow.",
       sizeBytes: 462_710_420,
       downloadBytes: 421_660_176,
       installed: false,

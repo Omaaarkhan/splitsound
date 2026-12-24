@@ -82,9 +82,7 @@ const StemChannelStrip = memo(function StemChannelStrip({
 
       <div
         className="ch__heard"
-        {...(heardText
-          ? tip("Heard in this stem", { detail: heardText, placement: "right" })
-          : {})}
+        {...(heardText ? tip("Heard in this stem", { detail: heardText, placement: "right" }) : {})}
       >
         {heardText}
       </div>

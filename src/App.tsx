@@ -262,9 +262,7 @@ export default function App() {
         <PreSplitView session={session} onStartSplit={handleStartSplit} />
       )}
 
-      {showTransport ? (
-        <TransportBar session={session} onOpenExport={handleOpenExport} />
-      ) : null}
+      {showTransport ? <TransportBar session={session} onOpenExport={handleOpenExport} /> : null}
 
       {notice ? <NoticeBar notice={notice} aboveTransport={showTransport} /> : null}
 
