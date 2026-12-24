@@ -4,6 +4,7 @@ import { invoke } from "../ipc/client";
 import { startNativeStemDrag } from "../ipc/platform";
 import { useShallowStore } from "../stores/createStore";
 import {
+  clearLoopRegion,
   isChannelAudible,
   playbackStore,
   seekPlayback,
@@ -12,7 +13,8 @@ import {
   toggleChannelMute,
   toggleChannelSolo,
 } from "../stores/playbackStore";
-import { sessionStore } from "../stores/sessionStore";
+import { openSplitChoices, sessionStore } from "../stores/sessionStore";
+import { reportErrors } from "../stores/uiStore";
 import { renderTapeDragPreview } from "../utils/dragPreview";
 import { formatDb, formatElapsed } from "../utils/format";
 import { sortStemsForDisplay, stemName, stemNameLower } from "../utils/stems";
@@ -65,15 +67,15 @@ const StemChannelStrip = memo(function StemChannelStrip({
   }, [onDragOut, stem.id]);
   const handleGainChange = useCallback(
     (db: number) => {
-      void setChannelGain(stem.id, db);
+      reportErrors(setChannelGain(stem.id, db));
     },
     [stem.id],
   );
   const handleSolo = useCallback(() => {
-    void toggleChannelSolo(stem.id);
+    reportErrors(toggleChannelSolo(stem.id));
   }, [stem.id]);
   const handleMute = useCallback(() => {
-    void toggleChannelMute(stem.id);
+    reportErrors(toggleChannelMute(stem.id));
   }, [stem.id]);
 
   return (
@@ -218,31 +220,30 @@ export const StemsView = memo(function StemsView({ session }: StemsViewProps) {
 
   const durationSec = playbackDurationSec || session.track.durationSec;
   const handleSeek = useCallback((pos: number) => {
-    void seekPlayback(pos);
+    reportErrors(seekPlayback(pos));
   }, []);
   const handleChangeLoop = useCallback((nextLoop: { startSec: number; endSec: number } | null) => {
-    void setLoopRegion(nextLoop);
+    reportErrors(setLoopRegion(nextLoop));
+  }, []);
+  const handleClearLoop = useCallback(() => {
+    reportErrors(clearLoopRegion());
   }, []);
   const seekHandlers = useWellSeekHandlers(durationSec, true, handleSeek);
 
   const handleDragOut = useCallback(
     async (stemId: StemId) => {
-      try {
-        const preview = renderTapeDragPreview(stemId);
-        const paths = await invoke("prepare_drag", {
-          sessionId: session.id,
-          stemIds: [stemId],
-        });
-        await startNativeStemDrag(paths, preview);
-      } catch {
-        // ignore cancelled drag
-      }
+      const preview = renderTapeDragPreview(stemId);
+      const paths = await invoke("prepare_drag", {
+        sessionId: session.id,
+        stemIds: [stemId],
+      });
+      await startNativeStemDrag(paths, preview);
     },
     [session.id],
   );
   const triggerDragOut = useCallback(
     (stemId: StemId) => {
-      void handleDragOut(stemId);
+      reportErrors(handleDragOut(stemId));
     },
     [handleDragOut],
   );
@@ -255,7 +256,20 @@ export const StemsView = memo(function StemsView({ session }: StemsViewProps) {
   return (
     <main ref={deskRef} className="stems-desk">
       <aside className="stems-strip" aria-label="Stem mixer">
-        <div className="stems-strip__head">{stripHeader}</div>
+        <div className="stems-strip__head">
+          <span className="stems-strip__summary">{stripHeader}</span>
+          <button
+            type="button"
+            className="stems-strip__again"
+            onClick={openSplitChoices}
+            {...tip("Split again", {
+              detail: "Choose other stems or another quality for this song.",
+              placement: "bottom",
+            })}
+          >
+            Split again
+          </button>
+        </div>
 
         {presentStems.map((stem, idx) => {
           const ch = channels.find((c) => c.id === stem.id);
@@ -298,6 +312,7 @@ export const StemsView = memo(function StemsView({ session }: StemsViewProps) {
           loop={loop}
           onSeek={handleSeek}
           onChangeLoop={handleChangeLoop}
+          onClearLoop={handleClearLoop}
         />
         <LoopWash loop={loop} durationSec={durationSec} />
 

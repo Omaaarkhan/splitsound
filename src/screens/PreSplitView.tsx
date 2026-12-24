@@ -4,8 +4,15 @@ import { STEMS_BY_MODE } from "../ipc/contract";
 import { useShallowStore } from "../stores/createStore";
 import { retryInstrumentScan } from "../stores/index";
 import { modelsStore } from "../stores/modelsStore";
-import { playbackStore, seekPlayback, setLoopRegion } from "../stores/playbackStore";
+import {
+  clearLoopRegion,
+  playbackStore,
+  seekPlayback,
+  setLoopRegion,
+} from "../stores/playbackStore";
 import { sessionStore, setSplitMode, setSplitQuality } from "../stores/sessionStore";
+import { reportErrors } from "../stores/uiStore";
+import { formatBackendMessage } from "../utils/errors";
 import {
   QUALITY_LABEL,
   computeModelDownloadFraction,
@@ -14,6 +21,7 @@ import {
   getScanModels,
 } from "../utils/format";
 import { SPLIT_MODE_LABELS, SPLIT_MODES_ORDER, stemName } from "../utils/stems";
+import { RadioGroup } from "../components/primitives/RadioGroup";
 import { TapeSlivers } from "../components/primitives/TapeSlivers";
 import { tip } from "../components/primitives/Tooltip";
 import {
@@ -59,19 +67,26 @@ const QUALITY_TIPS: Record<Quality, { title: string; detail: string }> = {
 interface PreSplitViewProps {
   session: Session;
   onStartSplit: () => void;
+  /** Given when the song already has stems, which the user can go back to. */
+  onBackToStems?: () => void;
 }
 
 function handleSeekPlayback(pos: number): void {
-  void seekPlayback(pos);
+  reportErrors(seekPlayback(pos));
 }
 
 function handleChangeLoop(loop: { startSec: number; endSec: number } | null): void {
-  void setLoopRegion(loop);
+  reportErrors(setLoopRegion(loop));
+}
+
+function handleClearLoop(): void {
+  reportErrors(clearLoopRegion());
 }
 
 export const PreSplitView = memo(function PreSplitView({
   session,
   onStartSplit,
+  onBackToStems,
 }: PreSplitViewProps) {
   const { peaks, splitOptions, estimate } = useShallowStore(sessionStore, (s) => ({
     peaks: s.peaks,
@@ -95,7 +110,10 @@ export const PreSplitView = memo(function PreSplitView({
   const restrictedMissing = models.some((m) => m.restricted && !m.installed);
   const topDetections = session.detections.slice(0, 8);
   const sampleRateKhz = (session.track.sampleRate / 1000).toFixed(1).replace(/\.0$/, "");
-  const headerText = `${session.track.codec}, ${sampleRateKhz} kHz`;
+  const fileText = `${session.track.codec}, ${sampleRateKhz} kHz`;
+  let startLabel = "Split song";
+  if (session.status === "failed") startLabel = "Try again";
+  if (onBackToStems) startLabel = "Split again";
 
   const scanBatchSet = useMemo(() => new Set(scanBatchIds), [scanBatchIds]);
   const downloadFraction = computeModelDownloadFraction(models, progressById, scanBatchSet);
@@ -126,7 +144,9 @@ export const PreSplitView = memo(function PreSplitView({
   return (
     <main className="desk">
       <aside className="presplit-strip" aria-label="Split setup">
-        <div className="strip-head">{headerText}</div>
+        <div className="strip-head">
+          {onBackToStems ? "Split again with other settings" : fileText}
+        </div>
 
         <div className="presplit-strip__body">
           {session.status === "failed" ? (
@@ -136,8 +156,10 @@ export const PreSplitView = memo(function PreSplitView({
                 <span>Split didn&apos;t finish</span>
               </div>
               <p className="presplit-error__text">
-                {session.error ??
-                  "This song couldn't be split right now. Try again or choose another quality."}
+                {formatBackendMessage(
+                  session.error,
+                  "This song couldn't be split right now. Try again or choose another quality.",
+                )}
               </p>
             </section>
           ) : null}
@@ -217,7 +239,7 @@ export const PreSplitView = memo(function PreSplitView({
 
           <section className="presplit-section" aria-label="Split into">
             <h2 className="presplit-section__title">Split into</h2>
-            <div className="mode-list" role="radiogroup" aria-label="Split into">
+            <RadioGroup className="mode-list" label="Split into">
               {SPLIT_MODES_ORDER.map((mode: SplitMode) => {
                 const selected = splitOptions.mode === mode;
                 const suggested = session.suggestedMode === mode && session.analysis === "done";
@@ -228,6 +250,7 @@ export const PreSplitView = memo(function PreSplitView({
                     type="button"
                     role="radio"
                     aria-checked={selected}
+                    tabIndex={selected ? 0 : -1}
                     className={selected ? "mode-row mode-row--selected" : "mode-row"}
                     onClick={() => setSplitMode(mode)}
                     {...tip(MODE_TIPS[mode].title, {
@@ -251,12 +274,12 @@ export const PreSplitView = memo(function PreSplitView({
                   </button>
                 );
               })}
-            </div>
+            </RadioGroup>
           </section>
 
           <section className="presplit-section" aria-label="Quality">
             <h2 className="presplit-section__title">Quality</h2>
-            <div className="quality-switch" role="radiogroup" aria-label="Quality">
+            <RadioGroup className="quality-switch" label="Quality">
               {(["fast", "best", "studio"] as Quality[]).map((q) => {
                 const active = splitOptions.quality === q;
                 const label = QUALITY_LABEL[q];
@@ -266,6 +289,7 @@ export const PreSplitView = memo(function PreSplitView({
                     type="button"
                     role="radio"
                     aria-checked={active}
+                    tabIndex={active ? 0 : -1}
                     className={active ? "console-key console-key--selected" : "console-key"}
                     onClick={() => setSplitQuality(q)}
                     {...tip(QUALITY_TIPS[q].title, {
@@ -277,7 +301,7 @@ export const PreSplitView = memo(function PreSplitView({
                   </button>
                 );
               })}
-            </div>
+            </RadioGroup>
             <p className="presplit-note">{estimateText}</p>
             {estimate && estimate.downloadBytes > 0 ? (
               <p className="presplit-note">
@@ -288,9 +312,19 @@ export const PreSplitView = memo(function PreSplitView({
         </div>
 
         <div className="presplit-strip__foot">
+          {onBackToStems ? (
+            <p className="presplit-note">
+              Your current stems are kept until the new split is finished.
+            </p>
+          ) : null}
           <button type="button" className="primary-btn primary-btn--full" onClick={onStartSplit}>
-            {session.status === "failed" ? "Try again" : "Split song"}
+            {startLabel}
           </button>
+          {onBackToStems ? (
+            <button type="button" className="console-key" onClick={onBackToStems}>
+              Back to stems
+            </button>
+          ) : null}
         </div>
       </aside>
 
@@ -304,6 +338,7 @@ export const PreSplitView = memo(function PreSplitView({
           loop={loop}
           onSeek={handleSeekPlayback}
           onChangeLoop={handleChangeLoop}
+          onClearLoop={handleClearLoop}
         />
         <LoopWash loop={loop} durationSec={durationSec} />
         <div className="lane">

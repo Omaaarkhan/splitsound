@@ -1,7 +1,20 @@
-import type { ModelStatus, SplitOptions, UpdateInfo, UpdateProgress } from "../ipc/contract";
+import type {
+  ModelStatus,
+  Session,
+  SplitOptions,
+  UpdateInfo,
+  UpdateProgress,
+} from "../ipc/contract";
 import { getTransport, invoke, isTauriRuntime, listen, type UnlistenFn } from "../ipc/client";
-import { COPY, formatIpcError, isIpcError } from "../utils/errors";
-import { getScanModels } from "../utils/format";
+import { COPY, formatBackendMessage, formatIpcError, isIpcError } from "../utils/errors";
+import {
+  formatImportedModelsNotice,
+  formatImportFailures,
+  getScanModels,
+  shortName,
+  type ImportFailure,
+} from "../utils/format";
+import { exportStore } from "./exportStore";
 import {
   applyLibraryChanged,
   applyLibraryProgress,
@@ -13,9 +26,13 @@ import {
   applySessionSplitProgress,
   applySessionUpdated,
   closeSession,
+  isChoosingSplit,
+  navigationToken,
   openSession,
+  openSplitChoices,
   refreshSplitEstimate,
   sessionStore,
+  setCancellingSplit,
 } from "./sessionStore";
 import {
   applyPlaybackState,
@@ -35,7 +52,14 @@ import {
   refreshModels,
 } from "./modelsStore";
 import { refreshAppInfo, refreshSettingsAndInfo, settingsStore } from "./settingsStore";
-import { openPanel, showNotice } from "./uiStore";
+import { isSplitRunning, noteRunningSplit, trackSplit, type SplitOutcome } from "./splitOutcome";
+import {
+  clearStandingNotice,
+  closeSessionPanels,
+  openPanel,
+  setImporting,
+  showNotice,
+} from "./uiStore";
 
 let startupUpdateCheckDone = false;
 
@@ -54,7 +78,19 @@ export function formatUpdateProgressNotice(progress: UpdateProgress): string {
   return "Downloading the update";
 }
 
-export async function startInstallUpdate(): Promise<void> {
+/** Whether restarting now would throw away work: a split, the splits behind it, or an export. */
+function isWorkRunning(): boolean {
+  const { sessions } = libraryStore.getState();
+  return exportStore.getState().running !== null || sessions.some((s) => isSplitRunning(s.status));
+}
+
+/** Installs the update and restarts, asking first if that would stop a split or an export. */
+export async function startInstallUpdate(confirmed = false): Promise<void> {
+  if (!confirmed && isWorkRunning()) {
+    openPanel({ type: "confirm-update" });
+    return;
+  }
+  clearStandingNotice();
   showNotice("Downloading the update", {
     autoDismissMs: null,
     dismissLabel: null,
@@ -70,7 +106,7 @@ export function showUpdateAvailableNotice(update: UpdateInfo): void {
   showNotice(`SplitSound ${update.version} is available.`, {
     actionLabel: "Update and restart",
     dismissLabel: "Later",
-    autoDismissMs: null,
+    standing: true,
     onAction: () => {
       void startInstallUpdate();
     },
@@ -106,16 +142,33 @@ export async function checkForUpdatesManually(): Promise<
   }
 }
 
+/** Says that a split failed although the song still has the stems from an earlier one. */
+function formatFailedResplit(session: Session): string {
+  const reason = formatBackendMessage(session.error);
+  return `The new split didn't finish, so the earlier stems were kept. ${reason}`;
+}
+
 export async function openSongById(sessionId: string): Promise<void> {
+  if (sessionStore.getState().current?.id !== sessionId) {
+    closeSessionPanels();
+  }
   try {
     const defaultQuality = settingsStore.getState().settings.defaultQuality;
-    await Promise.all([openSession(sessionId, defaultQuality), loadPlaybackSession(sessionId)]);
+    const [session] = await Promise.all([
+      openSession(sessionId, defaultQuality),
+      loadPlaybackSession(sessionId),
+    ]);
+    const isOpen = sessionStore.getState().current?.id === sessionId;
+    if (isOpen && session.status === "ready" && session.error !== null) {
+      showNotice(formatFailedResplit(session), { tone: "error" });
+    }
   } catch (err) {
     showNotice(formatIpcError(err), { tone: "error" });
   }
 }
 
 export async function goHome(): Promise<void> {
+  closeSessionPanels();
   closeSession();
   try {
     await unloadPlaybackSession();
@@ -124,21 +177,61 @@ export async function goHome(): Promise<void> {
   }
 }
 
-export async function importAudioPaths(paths: string[]): Promise<void> {
-  if (paths.length === 0) return;
-  let firstImportedId: string | null = null;
-  for (const path of paths) {
+function fileNameOf(path: string): string {
+  return path.split(/[/\\]/).pop() || path;
+}
+
+/** The import under way. Files dropped in the meantime join its `paths`. */
+let importRun: { paths: string[]; done: Promise<void> } | null = null;
+
+/** Adds songs to the library one by one and opens the first, unless the user has moved on. */
+export function importAudioPaths(paths: string[]): Promise<void> {
+  if (importRun) {
+    importRun.paths.push(...paths);
+    return importRun.done;
+  }
+  if (paths.length === 0) return Promise.resolve();
+  const queue = [...paths];
+  importRun = { paths: queue, done: runImport(queue) };
+  return importRun.done;
+}
+
+async function runImport(paths: string[]): Promise<void> {
+  const startedAt = navigationToken();
+  const imported: Session[] = [];
+  const failures: ImportFailure[] = [];
+  let opening: Promise<void> | null = null;
+
+  // `paths` can grow while this runs.
+  for (let i = 0; i < paths.length; i++) {
+    const fileName = fileNameOf(paths[i]);
+    setImporting({ fileName, index: i + 1, total: paths.length });
     try {
-      const session = await invoke("import_track", { path });
-      if (!firstImportedId) {
-        firstImportedId = session.id;
+      const session = await invoke("import_track", { path: paths[i] });
+      imported.push(session);
+      if (!opening && navigationToken() === startedAt) {
+        opening = openSongById(session.id);
       }
     } catch (err) {
-      showNotice(formatIpcError(err), { tone: "error" });
+      failures.push({ fileName, message: formatIpcError(err) });
     }
   }
-  if (firstImportedId) {
-    await openSongById(firstImportedId);
+  importRun = null;
+  setImporting(null);
+  await opening;
+
+  if (failures.length > 0) {
+    showNotice(formatImportFailures(failures), { tone: "error" });
+  } else if (imported.length > 1) {
+    showNotice(`Added ${imported.length} songs to the library.`);
+  } else if (!opening) {
+    const [song] = imported;
+    showNotice(`Added ${shortName(song.track.title)} to the library.`, {
+      actionLabel: "Open",
+      onAction: () => {
+        void openSongById(song.id);
+      },
+    });
   }
 }
 
@@ -162,11 +255,6 @@ export async function requestStartSplit(
     return;
   }
 
-  const missingIds = (est?.models ?? []).filter((m) => !m.installed).map((m) => m.id);
-  if (missingIds.length > 0) {
-    markUserTriggeredDownloads(missingIds);
-  }
-
   try {
     await invoke("start_split", {
       sessionId,
@@ -174,9 +262,6 @@ export async function requestStartSplit(
       acceptRestricted: acceptRestricted || undefined,
     });
   } catch (err) {
-    if (missingIds.length > 0) {
-      markUserCancelledDownloads(missingIds);
-    }
     if (isIpcError(err) && err.code === "terms_required") {
       const model =
         est?.models.find((m) => m.restricted) ??
@@ -188,6 +273,77 @@ export async function requestStartSplit(
         });
         return;
       }
+    }
+    showNotice(formatIpcError(err), { tone: "error" });
+  }
+}
+
+/** Asks for the open song's split to stop. `session:updated` says when it has. */
+export async function requestCancelSplit(): Promise<void> {
+  const { current, cancellingSplit } = sessionStore.getState();
+  if (!current || cancellingSplit) return;
+  setCancellingSplit(current.id, true);
+  try {
+    await invoke("cancel_split", { sessionId: current.id });
+  } catch (err) {
+    setCancellingSplit(current.id, false);
+    showNotice(formatIpcError(err), { tone: "error" });
+  }
+}
+
+/** Tells the user how a split ended, unless the screen they are looking at already does. */
+function announceSplitOutcome(session: Session, outcome: SplitOutcome, wasDownloading: boolean) {
+  const title = shortName(session.track.title);
+  const openAction = {
+    actionLabel: "Open",
+    onAction: () => {
+      void openSongById(session.id);
+    },
+  };
+
+  if (outcome === "cancelled") {
+    showNotice(COPY.splitCancelled);
+    return;
+  }
+
+  if (sessionStore.getState().current?.id === session.id) {
+    if (outcome === "finished") return;
+    if (session.status === "ready") {
+      showNotice(formatFailedResplit(session), { tone: "error", autoDismissMs: null });
+    } else if (wasDownloading) {
+      showNotice(formatBackendMessage(session.error, COPY.modelDownloadFailed), { tone: "error" });
+    }
+    return;
+  }
+
+  if (outcome === "finished") {
+    showNotice(`${title} is split.`, openAction);
+  } else if (session.status === "ready") {
+    showNotice(`${title}: ${formatFailedResplit(session)}`, { tone: "error", ...openAction });
+  } else {
+    showNotice(`${title} couldn't be split. ${formatBackendMessage(session.error)}`, {
+      tone: "error",
+      ...openAction,
+    });
+  }
+}
+
+/** Installs model files fetched by hand, asking for consent first if one of them is restricted. */
+export async function importModelFiles(paths: string[], acceptRestricted = false): Promise<void> {
+  if (paths.length === 0) return;
+  try {
+    const recognised = await invoke("import_model_files", {
+      paths,
+      acceptRestricted: acceptRestricted || undefined,
+    });
+    showNotice(formatImportedModelsNotice(recognised.length), {
+      tone: recognised.length === 0 ? "error" : "info",
+    });
+  } catch (err) {
+    const model = findUninstalledRestrictedModel();
+    if (isIpcError(err) && err.code === "terms_required" && model) {
+      openPanel({ type: "consent", request: { kind: "import", model, paths } });
+      return;
     }
     showNotice(formatIpcError(err), { tone: "error" });
   }
@@ -248,21 +404,25 @@ export async function bootstrapApp(): Promise<UnlistenFn> {
       applyLibraryChanged(sessions);
       const current = sessionStore.getState().current;
       if (current && !sessions.some((s) => s.id === current.id)) {
+        closeSessionPanels();
         closeSession();
       }
       if (storageChanged) {
-        void refreshAppInfo();
+        // Only refreshes the size shown in Settings, so a failure is not worth a notice.
+        refreshAppInfo().catch(() => {});
       }
     }),
     listen("session:updated", (session) => {
-      const prev = sessionStore.getState();
-      const wasDownloadingSplit =
-        prev.current?.id === session.id &&
-        prev.current.status === "splitting" &&
-        prev.splitProgress?.stage === "downloading";
-      applySessionUpdated(session);
-      if (wasDownloadingSplit && session.status === "failed") {
-        showNotice(COPY.modelDownloadFailed, { tone: "error" });
+      // The library list is updated after this event, so it still has the previous status.
+      const listed = libraryStore.getState().sessions.find((s) => s.id === session.id);
+      if (listed && isSplitRunning(listed.status) && !isSplitRunning(session.status)) {
+        noteRunningSplit(session.id);
+      }
+      const wasDownloading = sessionStore.getState().splitProgress?.stage === "downloading";
+      const outcome = trackSplit(session);
+      applySessionUpdated(session, outcome);
+      if (outcome) {
+        announceSplitOutcome(session, outcome, wasDownloading);
       }
     }),
     listen("split:progress", (progress) => {
@@ -280,9 +440,8 @@ export async function bootstrapApp(): Promise<UnlistenFn> {
       if (failedModelIds.length > 0) {
         showNotice(COPY.modelDownloadFailed, { tone: "error" });
       }
-      const cur = sessionStore.getState().current;
-      if (cur && (cur.status === "imported" || cur.status === "failed")) {
-        void refreshSplitEstimate(cur.id);
+      if (isChoosingSplit(sessionStore.getState())) {
+        void refreshSplitEstimate();
       }
     }),
     listen("models:progress", (progress) => {
@@ -299,7 +458,16 @@ export async function bootstrapApp(): Promise<UnlistenFn> {
     }),
   ]);
 
-  await Promise.all([refreshSettingsAndInfo(), refreshModels(), refreshLibrary()]);
+  // One part failing (the engine, for example) must not take the others down with it.
+  const loads = await Promise.allSettled([
+    refreshSettingsAndInfo(),
+    refreshModels(),
+    refreshLibrary(),
+  ]);
+  const failed = loads.find((load) => load.status === "rejected");
+  if (failed) {
+    showNotice(formatIpcError(failed.reason), { tone: "error" });
+  }
 
   // Seed deterministic scene state when running against the browser mock
   if (!isTauriRuntime()) {
@@ -344,6 +512,7 @@ export async function bootstrapApp(): Promise<UnlistenFn> {
       scene === "ready-solo" ||
       scene === "loop" ||
       scene === "export" ||
+      scene === "split-again" ||
       scene === "settings" ||
       scene === "update"
     ) {
@@ -354,6 +523,8 @@ export async function bootstrapApp(): Promise<UnlistenFn> {
       }
       if (scene === "export") {
         openPanel({ type: "export" });
+      } else if (scene === "split-again") {
+        openSplitChoices();
       } else if (scene === "settings") {
         openPanel({ type: "settings" });
       } else if (scene === "update") {
