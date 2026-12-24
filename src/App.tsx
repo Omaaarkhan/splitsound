@@ -58,8 +58,14 @@ function targetUsesArrows(target: EventTarget | null): boolean {
   return ARROW_KEY_ROLES.has(target.getAttribute("role") ?? "");
 }
 
+/**
+ * The button last clicked with the pointer, until Tab moves the focus on. `:focus-visible`
+ * can't tell: it starts to match such a button as soon as any key is pressed.
+ */
+let clickedButton: Element | null = null;
+
 function targetUsesSpace(target: EventTarget | null): boolean {
-  return target instanceof HTMLButtonElement && target.matches(":focus-visible");
+  return target instanceof HTMLButtonElement && target !== clickedButton;
 }
 
 /** The stem in the given lane, counted from 1 at the top. */
@@ -189,7 +195,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const onPointerDown = (e: PointerEvent) => {
+      clickedButton = e.target instanceof Element ? e.target.closest("button") : null;
+    };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Tab") clickedButton = null;
       const { current, choosingSplit: choosing } = sessionStore.getState();
       const shortcut = resolveShortcut(e, {
         panelOpen: uiStore.getState().panel.type !== "none",
@@ -204,8 +214,12 @@ export default function App() {
       runShortcut(shortcut);
     };
 
+    window.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, []);
 
   const showTransport = session !== null;
