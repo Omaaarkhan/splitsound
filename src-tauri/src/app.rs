@@ -32,6 +32,8 @@ pub const MAX_MODEL_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_TAG_CHARS: usize = 1024;
 /// Maximum number of model download requests waiting behind the active one.
 const MAX_QUEUED_DOWNLOADS: usize = 32;
+/// How long deleting a song waits for its split, and then for its scan, to stop.
+const REMOVE_WAIT: Duration = Duration::from_secs(15);
 /// Age after which another session's cached drag-out copies are pruned.
 /// Kept long enough that DAWs holding live file references to dragged stems
 /// during a working session are not disrupted.
@@ -259,6 +261,10 @@ fn terms_required(models: &[&ModelStatus]) -> IpcError {
             names.join(" and ")
         ),
     )
+}
+
+fn being_removed() -> IpcError {
+    IpcError::busy("This song is being removed.")
 }
 
 fn file_not_found() -> IpcError {
@@ -674,24 +680,48 @@ impl AppCore {
         Ok(())
     }
 
-    fn mark_removing(&self, id: &str) -> RemovingGuard<'_> {
-        lock(&self.removing).insert(id.to_string());
-        RemovingGuard {
+    fn mark_removing(&self, id: &str) -> IpcResult<RemovingGuard<'_>> {
+        if !lock(&self.removing).insert(id.to_string()) {
+            return Err(being_removed());
+        }
+        Ok(RemovingGuard {
             set: &self.removing,
             id: id.to_string(),
-        }
+        })
     }
 
     fn remove_session(&self, id: &str) -> IpcResult<()> {
-        let _action = lock(&self.split_actions);
-        let _removing = self.mark_removing(id);
-        self.scans.cancel(id);
-        if let Cancelled::Queued(_) = self.splits.cancel(id) {
-            self.restore_after_cancel(id);
-        }
-        if !self.splits.wait_until_stopped(id, Duration::from_secs(15))
-            || !self.scans.wait_until_stopped(id, Duration::from_secs(15))
+        self.remove_session_within(id, REMOVE_WAIT)
+    }
+
+    /// Removes a session, giving its jobs up to `wait` each to stop.
+    fn remove_session_within(&self, id: &str, wait: Duration) -> IpcResult<()> {
+        // Only marking the session and cancelling its jobs needs
+        // `split_actions`: `start_split` refuses a session that is marked, so
+        // other songs can be split and cancelled during the wait below.
+        let removing = {
+            let _action = lock(&self.split_actions);
+            let removing = self.mark_removing(id)?;
+            self.scans.cancel(id);
+            if let Cancelled::Queued(_) = self.splits.cancel(id) {
+                self.restore_after_cancel(id);
+            }
+            removing
+        };
+        let result = self.remove_cancelled_session(id, wait);
+        drop(removing);
+        if result.is_err()
+            && let Ok(s) = self.library.get(id)
+            && s.analysis == AnalysisStatus::Pending
         {
+            // The song stays, so the scan that was cancelled is still due.
+            self.scans.push(id.to_string());
+        }
+        result
+    }
+
+    fn remove_cancelled_session(&self, id: &str, wait: Duration) -> IpcResult<()> {
+        if !self.splits.wait_until_stopped(id, wait) || !self.scans.wait_until_stopped(id, wait) {
             return Err(IpcError::busy(
                 "This song is still being processed. Try again shortly.",
             ));
@@ -890,7 +920,7 @@ impl AppCore {
         status: AnalysisStatus,
         result: Option<crate::engine::ScanResult>,
     ) {
-        let r = self.library.update(id, |s, _| {
+        let r = self.library.settle(id, |s, _| {
             s.analysis = status;
             if let Some(r) = result {
                 s.detections = r.detections;
@@ -906,7 +936,13 @@ impl AppCore {
         let Ok(dir) = self.library.dir(id) else {
             return;
         };
-        if !self.library.contains(id) {
+        // A scan can be queued again while an earlier one is winding down, so
+        // the first to finish settles it.
+        if !self
+            .library
+            .get(id)
+            .is_ok_and(|s| s.analysis == AnalysisStatus::Pending)
+        {
             return;
         }
         let scan = (|| -> IpcResult<Option<crate::engine::ScanResult>> {
@@ -1028,6 +1064,9 @@ impl AppCore {
     ) -> IpcResult<()> {
         let _action = lock(&self.split_actions);
         let s = self.library.get(id)?;
+        if lock(&self.removing).contains(id) {
+            return Err(being_removed());
+        }
         // The session status is the source of truth: a finished job may
         // still be winding down in the worker after reporting `ready`.
         if matches!(s.status, SessionStatus::Queued | SessionStatus::Splitting) {
@@ -1075,14 +1114,25 @@ impl AppCore {
     pub fn cancel_split(&self, id: &str) -> IpcResult<()> {
         let _action = lock(&self.split_actions);
         self.library.get(id)?;
-        if let Cancelled::Queued(_) = self.splits.cancel(id) {
-            self.restore_after_cancel(id);
+        match self.splits.cancel(id) {
+            Cancelled::Queued(_) => self.restore_after_cancel(id),
+            Cancelled::Running => {}
+            // `split_actions` is held, so a split about to be pushed can't be
+            // mistaken for one that lost its job. The status is read only now
+            // because the job may have finished a moment ago.
+            Cancelled::Idle => {
+                let s = self.library.get(id)?;
+                if matches!(s.status, SessionStatus::Queued | SessionStatus::Splitting) {
+                    log::warn!("session {id} had a split without a job; resetting it");
+                    self.restore_after_cancel(id);
+                }
+            }
         }
         Ok(())
     }
 
     fn restore_after_cancel(&self, id: &str) {
-        if let Ok((s, _)) = self.library.update(id, |s, prev| {
+        if let Ok((s, _)) = self.library.settle(id, |s, prev| {
             s.status = if s.stems.is_empty() {
                 SessionStatus::Imported
             } else {
@@ -1096,10 +1146,24 @@ impl AppCore {
         }
     }
 
+    /// Reports a failed split. A song that still has the stems of an earlier
+    /// split goes back to `ready` with them.
     fn fail_split(&self, id: &str, message: &str) {
-        if let Ok((s, _)) = self.library.update(id, |s, prev| {
-            s.status = SessionStatus::Failed;
-            s.split = prev.take();
+        let Ok(dir) = self.library.dir(id) else {
+            return;
+        };
+        if let Ok((s, _)) = self.library.settle(id, |s, prev| {
+            let has_stems =
+                !s.stems.is_empty() && s.stems.iter().all(|st| stem_path(&dir, st.id).is_file());
+            if has_stems {
+                s.status = SessionStatus::Ready;
+                s.split = prev.take();
+            } else {
+                s.status = SessionStatus::Failed;
+                s.stems.clear();
+                s.split = None;
+                *prev = None;
+            }
             s.error = Some(message.to_string());
         }) {
             self.session_changed(&s);
@@ -2099,6 +2163,10 @@ fn is_dir_tree_stale(dir: &Path, now: SystemTime, max_age: Duration) -> bool {
     }
     true
 }
+
+#[cfg(test)]
+#[path = "app_job_tests.rs"]
+mod job_tests;
 
 #[cfg(test)]
 mod tests {
