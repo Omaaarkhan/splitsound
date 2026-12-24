@@ -15,7 +15,7 @@ use crate::audio::peaks::MAX_BUCKETS;
 use crate::audio::player::Player;
 use crate::engine::{
     CancelToken, Engine, EngineProgress, EngineResult, ExportItem, ExportJob, ScanOutcome,
-    SplitRequest,
+    SplitRequest, discard_exported,
 };
 use crate::ipc::*;
 use crate::library::{Library, stem_path};
@@ -157,7 +157,18 @@ pub struct CoreOptions {
     pub engine: EngineResult<Arc<dyn Engine>>,
     pub events: Arc<dyn EventSink>,
     pub audio: BackendFactory,
+    /// See [`default_export_dir`]. Not created until an export needs it.
+    pub default_export_dir: Option<PathBuf>,
     pub version: String,
+}
+
+/// The folder offered for the first export: "SplitSound" inside the first of
+/// `parents` (the user's music folder, then lesser choices) that exists.
+pub fn default_export_dir(parents: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    parents
+        .into_iter()
+        .find(|p| p.is_absolute() && p.is_dir())
+        .map(|p| p.join("SplitSound"))
 }
 
 /// Per-session read/write locks so session deletion and stem swaps wait for
@@ -264,7 +275,12 @@ pub struct AppCore {
     splits: Worker<SplitJob>,
     split_actions: Mutex<()>,
     scans: Worker<String>,
+    /// Held by the export that is running; others wait for it.
     exports: Mutex<()>,
+    /// Exports that are running or waiting, for `cancel_export` and quitting.
+    active_exports: TaskSet,
+    /// Where the first export goes unless the user picks another folder.
+    default_export_dir: Option<PathBuf>,
     /// Serializes concurrent `prepare_drag` calls; never acquired by
     /// `split_inner` or `remove_session`.
     drag_prepare: Mutex<()>,
@@ -533,6 +549,8 @@ impl AppCore {
                 split_actions: Mutex::new(()),
                 scans,
                 exports: Mutex::new(()),
+                active_exports: TaskSet::default(),
+                default_export_dir: opts.default_export_dir,
                 drag_prepare: Mutex::new(()),
                 drag_state: Mutex::new(DragCopyState::new()),
                 session_locks: SessionLocks::default(),
@@ -586,10 +604,14 @@ impl AppCore {
         self.downloads.signal_shutdown();
         self.splits.signal_shutdown();
         self.scans.signal_shutdown();
+        self.active_exports.close();
         let deadline = Instant::now() + wait;
         self.downloads.shutdown_by(deadline);
         self.splits.shutdown_by(deadline);
         self.scans.shutdown_by(deadline);
+        if !self.active_exports.wait_until_idle(deadline) {
+            log::warn!("an export did not stop in time; leaving it behind");
+        }
         if let Ok(engine) = &self.engine {
             engine.unload_models();
         }
@@ -1560,15 +1582,52 @@ impl AppCore {
         Ok(out)
     }
 
+    /// True for the default export folder and nothing else, however the path
+    /// is spelled. It is the one folder that can be exported to without having
+    /// been picked, because it was chosen by the app and not by the webview.
+    pub fn is_default_export_dir(&self, path: &Path) -> bool {
+        let Some(default) = &self.default_export_dir else {
+            return false;
+        };
+        path == default
+            || matches!(
+                (dunce_canonicalize(path), dunce_canonicalize(default)),
+                (Ok(a), Ok(b)) if a == b
+            )
+    }
+
+    /// Creates the default export folder if `path` is that folder and it is
+    /// missing. Returns whether it did.
+    fn create_default_export_dir(&self, path: &Path) -> IpcResult<bool> {
+        if path.exists() || !self.is_default_export_dir(path) {
+            return Ok(false);
+        }
+        fs::create_dir(path).map_err(|e| IpcError::io("create the export folder", &e))?;
+        Ok(true)
+    }
+
+    /// Cancels the running export and any that wait for it.
+    pub fn cancel_export(&self) {
+        self.active_exports.cancel_all();
+    }
+
+    /// Writes stems, and optionally a mixdown, to a folder. If that fails or
+    /// is cancelled, nothing the export made is left behind.
     pub fn export_stems(&self, id: &str, options: ExportOptions) -> IpcResult<ExportResult> {
         let engine = self.engine()?;
+        let task = self.active_exports.enter(&CancelToken::new());
+        let cancel = task.token();
+        // Lock order: `exports` -> `session_lock`.
         let _export = lock(&self.exports);
         let session_lock = self.session_locks.get(id);
         let _read = read_lock(&session_lock);
         let s = self.library.get(id)?;
         let stems = Self::checked_stems(&s, &options.stem_ids)?;
-        if stems.is_empty() {
+        if stems.is_empty() && !options.include_mixdown {
             return Err(IpcError::internal("Choose at least one stem to export."));
+        }
+        if cancel.is_cancelled() {
+            return Err(IpcError::cancelled());
         }
         let d = &options.destination_dir;
         if d.is_empty() || d.contains('\0') || !Path::new(d).is_absolute() {
@@ -1577,52 +1636,21 @@ impl AppCore {
                 "That folder doesn't exist.",
             ));
         }
+        let created = self.create_default_export_dir(Path::new(d))?;
         let dest = dunce_canonicalize(Path::new(d))
             .ok()
             .filter(|p| p.is_dir())
             .ok_or_else(|| IpcError::new(ErrorCode::FileNotFound, "That folder doesn't exist."))?;
-        let dir = self.library.dir(id)?;
-        let title = sanitize_file_stem(&s.track.title);
-        let ext = options.format.extension();
-        let mut taken: Vec<PathBuf> = Vec::new();
-        let mut items = Vec::new();
-        for st in &stems {
-            let p = unique_path(
-                &dest,
-                &format!("{title} ({})", st.display_name()),
-                ext,
-                &taken,
-            )
-            .map_err(|e| IpcError::io("choose an export file name", &e))?;
-            taken.push(p.clone());
-            items.push(ExportItem {
-                sources: vec![(stem_path(&dir, *st), 1.0)],
-                dest: p,
-            });
-        }
-        if options.include_mixdown {
-            let (gains, master) = self
-                .player
-                .mixdown_gains(id)
-                .unwrap_or_else(|| (stems.iter().map(|s| (*s, 1.0)).collect(), 1.0));
-            let sources = stems
-                .iter()
-                .map(|st| {
-                    let g = gains.iter().find(|(s, _)| s == st).map_or(1.0, |(_, g)| *g);
-                    (stem_path(&dir, *st), g * master)
-                })
-                .collect();
-            let p = unique_path(&dest, &format!("{title} (Mix)"), ext, &taken)
-                .map_err(|e| IpcError::io("choose an export file name", &e))?;
-            items.push(ExportItem { sources, dest: p });
-        }
-        let files = engine.export(
-            &ExportJob {
-                format: options.format,
-                items,
-            },
-            &CancelToken::new(),
-        )?;
+        let files = match self.export_files(engine, &s, &stems, &options, &dest, cancel) {
+            Ok(files) => files,
+            Err(e) => {
+                if created {
+                    // Fails, as it should, if something else is in there by now.
+                    let _ = fs::remove_dir(&dest);
+                }
+                return Err(e);
+            }
+        };
         self.remember(&dest);
         for f in &files {
             self.remember(f);
@@ -1638,6 +1666,73 @@ impl AppCore {
             destination_dir: dest_s,
             files: files.iter().map(|f| path_string(f)).collect(),
         })
+    }
+
+    /// Picks free names in `dest` and has the engine write the files.
+    fn export_files(
+        &self,
+        engine: &dyn Engine,
+        s: &Session,
+        stems: &[StemId],
+        options: &ExportOptions,
+        dest: &Path,
+        cancel: &CancelToken,
+    ) -> IpcResult<Vec<PathBuf>> {
+        let id = s.id.as_str();
+        let dir = self.library.dir(id)?;
+        let title = sanitize_file_stem(&s.track.title);
+        let ext = options.format.extension();
+        let mut taken: Vec<PathBuf> = Vec::new();
+        let mut items = Vec::new();
+        for st in stems {
+            let p = unique_path(
+                dest,
+                &format!("{title} ({})", st.display_name()),
+                ext,
+                &taken,
+            )
+            .map_err(|e| IpcError::io("choose an export file name", &e))?;
+            taken.push(p.clone());
+            items.push(ExportItem {
+                sources: vec![(stem_path(&dir, *st), 1.0)],
+                dest: p,
+            });
+        }
+        if options.include_mixdown {
+            // Without a selection, the mixdown is the whole song as heard.
+            let mixed: Vec<StemId> = if stems.is_empty() {
+                s.stems.iter().map(|st| st.id).collect()
+            } else {
+                stems.to_vec()
+            };
+            let (gains, master) = self
+                .player
+                .mixdown_gains(id)
+                .unwrap_or_else(|| (mixed.iter().map(|s| (*s, 1.0)).collect(), 1.0));
+            let sources = mixed
+                .iter()
+                .map(|st| {
+                    let g = gains.iter().find(|(s, _)| s == st).map_or(1.0, |(_, g)| *g);
+                    (stem_path(&dir, *st), g * master)
+                })
+                .collect();
+            let p = unique_path(dest, &format!("{title} (Mix)"), ext, &taken)
+                .map_err(|e| IpcError::io("choose an export file name", &e))?;
+            items.push(ExportItem { sources, dest: p });
+        }
+        let files = engine.export(
+            &ExportJob {
+                format: options.format,
+                items,
+            },
+            cancel,
+        )?;
+        if cancel.is_cancelled() {
+            // Cancelled just as the last file was finished.
+            discard_exported(&files);
+            return Err(IpcError::cancelled());
+        }
+        Ok(files)
     }
 
     /// Revokes `handed_out` authorization for all drag paths under session `id`
@@ -2049,6 +2144,7 @@ impl AppCore {
             cpu_threads: hw.cpu_threads,
             models_dir: path_string(&self.paths.models_dir),
             library_dir: path_string(&self.paths.library_dir),
+            default_export_dir: self.default_export_dir.as_deref().map(path_string),
             library_bytes: self.library.total_bytes(),
         }
     }
@@ -2297,6 +2393,7 @@ mod tests {
                 engine: Ok(engine),
                 events: Arc::new(RecordingSink::default()),
                 audio: Arc::new(|| Box::new(NoDeviceBackend) as Box<dyn AudioBackend>),
+                default_export_dir: None,
                 version: "0.0.0-test".into(),
             })
             .unwrap();

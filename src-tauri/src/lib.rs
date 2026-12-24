@@ -39,7 +39,7 @@ use tauri::{
     WindowEvent,
 };
 
-use crate::app::{AppCore, AppPaths, CoreOptions};
+use crate::app::{AppCore, AppPaths, CoreOptions, default_export_dir};
 use crate::audio::output::CpalBackend;
 use crate::engine::EngineConfig;
 use crate::ipc::{AppEvent, EventSink};
@@ -157,6 +157,16 @@ pub fn run() {
                 engine,
                 events: sink.clone(),
                 audio: CpalBackend::factory(),
+                default_export_dir: default_export_dir(
+                    [
+                        resolver.audio_dir(),
+                        resolver.download_dir(),
+                        resolver.document_dir(),
+                        resolver.home_dir(),
+                    ]
+                    .into_iter()
+                    .flatten(),
+                ),
                 version: app.package_info().version.to_string(),
             })?;
             if let Some(dir) = core.get_settings().export_dir {

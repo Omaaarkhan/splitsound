@@ -557,6 +557,8 @@ pub struct AppInfo {
     pub cpu_threads: u32,
     pub models_dir: String,
     pub library_dir: String,
+    /// Offered for the first export; created when an export needs it.
+    pub default_export_dir: Option<String>,
     pub library_bytes: u64,
 }
 
@@ -971,6 +973,7 @@ mod tests {
                 cpu_threads: 8,
                 models_dir: "/m".into(),
                 library_dir: "/l".into(),
+                default_export_dir: None,
                 library_bytes: 0,
             },
             &[
@@ -981,6 +984,7 @@ mod tests {
                 "cpuThreads",
                 "modelsDir",
                 "libraryDir",
+                "defaultExportDir",
                 "libraryBytes",
             ],
         );

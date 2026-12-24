@@ -14,6 +14,8 @@ type ScanHook = dyn Fn(&CancelToken) -> Option<EngineResult<ScanOutcome>> + Send
 type DownloadHook =
     dyn Fn(&[String], &mut Progress, &CancelToken) -> Option<EngineResult<()>> + Send + Sync;
 type Progress<'a> = dyn FnMut(ModelDownloadProgress) + Send + 'a;
+type ExportHook =
+    dyn Fn(&ExportJob, &CancelToken) -> Option<EngineResult<Vec<PathBuf>>> + Send + Sync;
 type SplitHook = dyn Fn(&SplitRequest, &CancelToken) -> Option<EngineError> + Send + Sync;
 
 /// What to do instead of (or before) a step of the mock engine. A hook that
@@ -23,6 +25,7 @@ struct Hooks {
     scan: Option<Box<ScanHook>>,
     split: Option<Box<SplitHook>>,
     download: Option<Box<DownloadHook>>,
+    export: Option<Box<ExportHook>>,
 }
 
 struct HookedEngine {
@@ -59,7 +62,11 @@ impl Engine for HookedEngine {
         }
     }
     fn export(&self, j: &ExportJob, c: &CancelToken) -> EngineResult<Vec<PathBuf>> {
-        self.mock.export(j, c)
+        self.hooks
+            .export
+            .as_ref()
+            .and_then(|hook| hook(j, c))
+            .unwrap_or_else(|| self.mock.export(j, c))
     }
     fn list_models(&self) -> Vec<ModelStatus> {
         self.mock.list_models()
@@ -97,6 +104,7 @@ struct Fixture {
 impl Fixture {
     fn new(hooks: Hooks) -> Self {
         let root = std::env::temp_dir().join(format!("ss-jobs-{}", util::new_session_id()));
+        fs::create_dir(&root).unwrap();
         let paths = AppPaths::under(&root);
         let config = EngineConfig {
             models_dir: paths.models_dir.clone(),
@@ -112,6 +120,7 @@ impl Fixture {
             })),
             events: sink.clone(),
             audio: Arc::new(|| Box::new(NoDeviceBackend) as Box<dyn AudioBackend>),
+            default_export_dir: default_export_dir([root.clone()]),
             version: "0.0.0-test".into(),
         })
         .unwrap();
@@ -479,4 +488,209 @@ fn quitting_gives_up_on_a_job_that_ignores_the_cancel() {
     f.core.shutdown_within(Duration::from_millis(100));
     assert!(started.elapsed() < Duration::from_secs(5));
     release.store(true, Ordering::SeqCst);
+}
+
+fn export_options(dir: &Path, stem_ids: &[StemId], include_mixdown: bool) -> ExportOptions {
+    ExportOptions {
+        stem_ids: stem_ids.to_vec(),
+        format: ExportFormat::Wav32f,
+        destination_dir: path_string(dir),
+        include_mixdown,
+    }
+}
+
+fn file_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+const BOTH: &[StemId] = &[StemId::Vocals, StemId::Instrumental];
+
+#[test]
+fn a_cancelled_export_leaves_only_what_was_there_before() {
+    let writing = Arc::new(AtomicBool::new(false));
+    let writing_hook = writing.clone();
+    let f = Fixture::new(Hooks {
+        // Finishes every file, but only notices the cancel afterwards.
+        export: Some(Box::new(move |job, cancel| {
+            for item in &job.items {
+                fs::write(&item.dest, b"audio").unwrap();
+            }
+            writing_hook.store(true, Ordering::SeqCst);
+            while !cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Some(Ok(job.items.iter().map(|item| item.dest.clone()).collect()))
+        })),
+        ..Default::default()
+    });
+    let id = f.import("song.wav");
+    f.split_and_wait(&id);
+    let out = f.root.join("exports");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("song (Vocals).wav"), b"mine").unwrap();
+
+    std::thread::scope(|scope| {
+        let export = scope.spawn(|| f.core.export_stems(&id, export_options(&out, BOTH, true)));
+        wait_for_flag(&writing);
+        assert_eq!(file_names(&out).len(), 4);
+        // A second export is waiting for the first. Cancel stops both.
+        let second = scope.spawn(|| f.core.export_stems(&id, export_options(&out, BOTH, true)));
+        std::thread::sleep(Duration::from_millis(50));
+        f.core.cancel_export();
+        for export in [export, second] {
+            assert_eq!(
+                export.join().unwrap().unwrap_err().code,
+                ErrorCode::Cancelled
+            );
+        }
+    });
+    assert_eq!(file_names(&out), vec!["song (Vocals).wav"]);
+    assert_eq!(fs::read(out.join("song (Vocals).wav")).unwrap(), b"mine");
+    assert_eq!(f.core.get_settings().export_dir, None);
+}
+
+#[test]
+fn quitting_cancels_the_export_and_waits_for_it() {
+    let writing = Arc::new(AtomicBool::new(false));
+    let writing_hook = writing.clone();
+    let f = Fixture::new(Hooks {
+        export: Some(Box::new(move |job, cancel| {
+            fs::write(&job.items[0].dest, b"audio").unwrap();
+            writing_hook.store(true, Ordering::SeqCst);
+            while !cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Some(Ok(vec![job.items[0].dest.clone()]))
+        })),
+        ..Default::default()
+    });
+    let id = f.import("song.wav");
+    f.split_and_wait(&id);
+    let out = f.root.join("exports");
+    fs::create_dir(&out).unwrap();
+    std::thread::scope(|scope| {
+        let export = scope.spawn(|| f.core.export_stems(&id, export_options(&out, BOTH, false)));
+        wait_for_flag(&writing);
+        f.core.shutdown();
+        assert!(file_names(&out).is_empty(), "shutdown waits for the export");
+        assert!(export.join().unwrap().is_err());
+    });
+    // Nothing new can start any more.
+    let error = f
+        .core
+        .export_stems(&id, export_options(&out, BOTH, false))
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Cancelled);
+}
+
+#[test]
+fn a_mixdown_alone_contains_every_stem_at_the_mixer_levels() {
+    let f = Fixture::new(Hooks::default());
+    let id = f.import("song.wav");
+    f.split_and_wait(&id);
+    let out = f.root.join("exports");
+    fs::create_dir(&out).unwrap();
+
+    assert!(
+        f.core
+            .export_stems(&id, export_options(&out, &[], false))
+            .is_err()
+    );
+    let peak = |path: &str| {
+        let wav = crate::audio::mapped::MappedWav::open(Path::new(path)).unwrap();
+        wav.samples().iter().fold(0f32, |a, b| a.max(b.abs()))
+    };
+    let all = f
+        .core
+        .export_stems(&id, export_options(&out, &[], true))
+        .unwrap();
+    assert_eq!(all.files.len(), 1);
+    assert!(all.files[0].ends_with("song (Mix).wav"));
+    // The stems add up to the original.
+    assert!((peak(&all.files[0]) - 0.2).abs() < 1e-3);
+
+    f.core.playback_load(&id).unwrap();
+    for stem in [SourceId::Vocals, SourceId::Instrumental] {
+        f.core
+            .player
+            .set_channel(stem, None, Some(true), None)
+            .unwrap();
+    }
+    let muted = f
+        .core
+        .export_stems(&id, export_options(&out, &[], true))
+        .unwrap();
+    assert_eq!(peak(&muted.files[0]), 0.0);
+}
+
+#[test]
+fn the_default_export_folder_needs_no_picking_and_is_created_by_the_export() {
+    let fail = Arc::new(AtomicBool::new(true));
+    let fail_export = fail.clone();
+    let f = Fixture::new(Hooks {
+        export: Some(Box::new(move |_, _| {
+            fail_export
+                .load(Ordering::SeqCst)
+                .then(|| Err(EngineError::new(ErrorCode::DiskFull, "The disk is full.")))
+        })),
+        ..Default::default()
+    });
+    let id = f.import("song.wav");
+    f.split_and_wait(&id);
+    let default = PathBuf::from(f.core.get_app_info().default_export_dir.unwrap());
+    assert_eq!(default, f.root.join("SplitSound"));
+    assert!(!default.exists());
+
+    // Only that exact folder is trusted.
+    let picked = crate::picker::PickedPaths::default();
+    let check =
+        |dir: &Path| crate::commands::check_export_dir(&f.core, &picked, &dir.to_string_lossy());
+    assert_eq!(check(&default).unwrap(), default);
+    fs::create_dir_all(f.root.join("elsewhere")).unwrap();
+    for denied in [
+        f.root.clone(),
+        default.join("inside"),
+        f.root.join("elsewhere"),
+        default.join("..").join("elsewhere"),
+    ] {
+        assert!(check(&denied).is_err(), "{}", denied.display());
+    }
+
+    // A failed export doesn't leave the new folder behind.
+    let error = f
+        .core
+        .export_stems(&id, export_options(&default, BOTH, false))
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::DiskFull);
+    assert!(!default.exists());
+
+    fail.store(false, Ordering::SeqCst);
+    let result = f
+        .core
+        .export_stems(&id, export_options(&default, BOTH, false))
+        .unwrap();
+    assert_eq!(file_names(&default).len(), 2);
+    // The path that comes back is accepted for the next export.
+    assert!(check(Path::new(&result.destination_dir)).is_ok());
+    for denied in [default.join("inside"), f.root.join("elsewhere")] {
+        fs::create_dir_all(&denied).unwrap();
+        assert!(check(&denied).is_err(), "{}", denied.display());
+    }
+}
+
+#[test]
+fn the_default_export_folder_is_in_the_first_parent_that_exists() {
+    let root = std::env::temp_dir();
+    let missing = root.join(util::new_session_id());
+    assert_eq!(
+        default_export_dir([missing.clone(), root.clone()]),
+        Some(root.join("SplitSound"))
+    );
+    assert_eq!(default_export_dir([missing]), None);
+    assert_eq!(default_export_dir([]), None);
 }

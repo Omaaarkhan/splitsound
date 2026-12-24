@@ -60,7 +60,7 @@ async ({ denied, export: destinationDir, song, real, emptyStore }) => {
       const info = await invoke("get_app_info");
       require(!info.gpu.available && info.gpu.name === null, "GPU must be disabled");
       await invoke("update_settings", { patch: { acceleration: "gpu", threads: 4 } });
-      require((await invoke("get_app_info")).cpuThreads === 4, "thread settings were not applied");
+      require((await invoke("get_settings")).threads === 4, "thread settings were not applied");
     }
 
     const state = await invoke("playback_load", { sessionId });

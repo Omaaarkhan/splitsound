@@ -17,7 +17,7 @@ use splitsound_core as core;
 use super::{
     CancelToken, DecodedTrack, Engine, EngineConfig, EngineError, EngineProgress, EngineResult,
     ExportItem, ExportJob, HardwareInfo, ScanOutcome, ScanResult, SplitOutput, SplitPlan,
-    SplitRequest, StemAnalysis,
+    SplitRequest, StemAnalysis, discard_exported,
 };
 use crate::ipc::{
     Detection, ErrorCode, ExportFormat, GpuInfo, ModelDownloadProgress, ModelStatus, Peaks,
@@ -506,8 +506,10 @@ impl Engine for CoreEngine {
             ExportFormat::Flac => core::ExportFormat::Flac,
             ExportFormat::Mp3 => core::ExportFormat::Mp3,
         };
-        let export_one = |item: &ExportItem| -> EngineResult<PathBuf> {
-            let progress = ProgressBridge::silent(cancel);
+        // Stops every worker: on a cancel, or when one of the items fails.
+        let stop = cancel.child();
+        let export_one = |item: &ExportItem| -> EngineResult<()> {
+            let progress = ProgressBridge::silent(&stop);
             if let [(path, 1.0)] = item.sources.as_slice() {
                 core::engine::export_file(path, format, &item.dest, &progress)?;
             } else {
@@ -525,44 +527,40 @@ impl Engine for CoreEngine {
                     .collect();
                 core::engine::export_mixdown(&sources, format, &item.dest, &progress)?;
             }
-            Ok(item.dest.clone())
+            Ok(())
         };
-        if job.items.len() <= 1 {
-            let mut files = Vec::with_capacity(job.items.len());
-            for item in &job.items {
-                files.push(export_one(item)?);
-            }
-            return Ok(files);
-        }
         let workers = self.engine.threads().clamp(2, 4).min(job.items.len());
         let next = AtomicUsize::new(0);
-        let results: Vec<Mutex<Option<EngineResult<PathBuf>>>> =
-            (0..job.items.len()).map(|_| Mutex::new(None)).collect();
+        let finished: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        // The first error is the cause; later ones only say "cancelled".
+        let failure: Mutex<Option<EngineError>> = Mutex::new(None);
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 scope.spawn(|| {
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= job.items.len() {
+                    while !stop.is_cancelled() {
+                        let Some(item) = job.items.get(next.fetch_add(1, Ordering::Relaxed)) else {
                             break;
+                        };
+                        match export_one(item) {
+                            Ok(()) => lock(&finished).push(item.dest.clone()),
+                            Err(error) => {
+                                lock(&failure).get_or_insert(error);
+                                stop.cancel();
+                            }
                         }
-                        let res = export_one(&job.items[i]);
-                        *lock(&results[i]) = Some(res);
                     }
                 });
             }
         });
-        let mut files = Vec::with_capacity(job.items.len());
-        for slot in results {
-            let res = lock(&slot).take().unwrap_or_else(|| {
-                Err(EngineError::new(
-                    ErrorCode::Internal,
-                    "Export task did not finish.",
-                ))
-            })?;
-            files.push(res);
+        let mut failure = failure.into_inner().unwrap_or_else(|e| e.into_inner());
+        if failure.is_none() && cancel.is_cancelled() {
+            failure = Some(EngineError::cancelled());
         }
-        Ok(files)
+        if let Some(error) = failure {
+            discard_exported(&lock(&finished));
+            return Err(error);
+        }
+        Ok(job.items.iter().map(|item| item.dest.clone()).collect())
     }
 
     fn list_models(&self) -> Vec<ModelStatus> {
@@ -641,17 +639,93 @@ impl Engine for CoreEngine {
     }
 
     fn hardware(&self) -> HardwareInfo {
-        let threads = self.requested_threads.load(Ordering::Relaxed);
         HardwareInfo {
             gpu: GpuInfo {
                 available: false,
                 name: None,
             },
-            cpu_threads: if threads == 0 {
-                core::runtime::auto_threads() as u32
-            } else {
-                threads
-            },
+            // What the machine has, not what is in use: it is the upper end
+            // of the thread setting.
+            cpu_threads: thread::available_parallelism().map_or(1, |n| n.get() as u32),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::wav::write_working;
+
+    /// The real engine, without a usable ONNX Runtime. Enough for
+    /// everything but inference.
+    fn engine() -> (CoreEngine, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ss-core-{}", crate::util::new_session_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = dir.join("onnxruntime");
+        std::fs::write(&runtime, vec![0u8; 64 * 1024]).unwrap();
+        let engine = CoreEngine::new(EngineConfig {
+            models_dir: dir.join("models"),
+            cache_dir: dir.join("cache"),
+            onnxruntime: Some(runtime),
+        })
+        .unwrap();
+        (engine, dir)
+    }
+
+    #[test]
+    fn the_thread_setting_does_not_change_what_the_machine_has() {
+        let (engine, dir) = engine();
+        let available = thread::available_parallelism().unwrap().get() as u32;
+        assert_eq!(engine.hardware().cpu_threads, available);
+        engine.configure_threads(1);
+        assert_eq!(engine.hardware().cpu_threads, available);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_or_cancelled_export_leaves_no_files() {
+        let (engine, dir) = engine();
+        let stem = dir.join("stem.wav");
+        write_working(&stem, &vec![0.1f32; 88_200]).unwrap();
+        let out = dir.join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("existing.wav"), b"mine").unwrap();
+        let job = |sources: &[&Path]| ExportJob {
+            format: ExportFormat::Wav16,
+            items: sources
+                .iter()
+                .enumerate()
+                .map(|(i, source)| ExportItem {
+                    sources: vec![(source.to_path_buf(), 1.0)],
+                    dest: out.join(format!("{i}.wav")),
+                })
+                .collect(),
+        };
+        let count = || std::fs::read_dir(&out).unwrap().count();
+
+        // The last item fails after others have been finished.
+        let missing = dir.join("missing.wav");
+        let mut sources = vec![stem.as_path(); 9];
+        sources.push(&missing);
+        let error = engine
+            .export(&job(&sources), &CancelToken::new())
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::FileNotFound);
+        assert_eq!(count(), 1);
+
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        let error = engine.export(&job(&sources[..3]), &cancelled).unwrap_err();
+        assert!(error.is_cancelled());
+        assert_eq!(count(), 1);
+
+        let files = engine
+            .export(&job(&sources[..3]), &CancelToken::new())
+            .unwrap();
+        assert_eq!(
+            files,
+            vec![out.join("0.wav"), out.join("1.wav"), out.join("2.wav")]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -45,6 +45,7 @@ fn start_with(root: PathBuf, engine: impl FnOnce(&AppPaths) -> Arc<dyn Engine>) 
         paths,
         events: sink.clone(),
         audio: Arc::new(|| Box::new(NoDeviceBackend) as Box<dyn AudioBackend>),
+        default_export_dir: None,
         version: "0.0.0-test".into(),
     })
     .unwrap();
