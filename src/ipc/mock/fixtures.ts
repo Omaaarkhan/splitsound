@@ -1,5 +1,4 @@
 import type { AppInfo, ModelStatus, Session, Settings, StemId, StemInfo } from "../contract";
-import { MOCK_NOW_ISO } from "../../utils/clock";
 import { generateActivity } from "./waveforms";
 
 export const DEMUCS_TERMS =
@@ -81,11 +80,18 @@ export function createInitialModels(): ModelStatus[] {
   ];
 }
 
+/** The folders the browser's stand-in for the folder dialog goes through, first the default. */
+export const MOCK_EXPORT_DIRS = [
+  "/Users/demo/Music/SplitSound",
+  "/Users/demo/Desktop/Stems",
+  "/Users/demo/Documents/Projects",
+] as const;
+
 export function createInitialSettings(): Settings {
   return {
     defaultQuality: "fast",
     exportFormat: "wav24",
-    exportDir: "/Users/demo/Music/SplitSound",
+    exportDir: null,
     acceleration: "auto",
     threads: 0,
     checkForUpdates: true,
@@ -101,6 +107,7 @@ export function createInitialAppInfo(libraryBytes: number): AppInfo {
     cpuThreads: 8,
     modelsDir: "/Users/demo/Library/Application Support/SplitSound/models",
     libraryDir: "/Users/demo/Library/Application Support/SplitSound/library",
+    defaultExportDir: MOCK_EXPORT_DIRS[0],
     libraryBytes,
   };
 }
@@ -151,7 +158,7 @@ function makeStem(
 export function createInitialSessions(): Session[] {
   const goldenHour: Session = {
     id: "golden-hour",
-    createdAt: MOCK_NOW_ISO,
+    createdAt: "2026-11-19T18:58:00.000Z",
     track: {
       path: "/Users/demo/Music/Golden Hour on Larkin Street.flac",
       fileName: "Golden Hour on Larkin Street.flac",
@@ -182,7 +189,7 @@ export function createInitialSessions(): Session[] {
     split: {
       mode: "all",
       quality: "fast",
-      finishedAt: MOCK_NOW_ISO,
+      finishedAt: "2026-11-19T18:59:00.000Z",
       elapsedSec: 48,
       modelIds: ["scnet_small", "htdemucs_6s"],
     },
@@ -348,7 +355,8 @@ export function createInitialSessions(): Session[] {
     split: {
       mode: "all",
       quality: "fast",
-      finishedAt: "",
+      // While a split runs this is the time it was queued.
+      finishedAt: "2026-11-19T18:56:00.000Z",
       elapsedSec: 0,
       modelIds: ["scnet_small", "htdemucs_6s"],
     },

@@ -31,6 +31,7 @@ import {
   createInitialSessions,
   createInitialSettings,
   MOCK_ARTWORK,
+  MOCK_EXPORT_DIRS,
 } from "./fixtures";
 import { generateActivity, generatePeaks } from "./waveforms";
 
@@ -47,6 +48,7 @@ export type MockScene =
   | "ready-solo"
   | "loop"
   | "export"
+  | "split-again"
   | "settings"
   | "update"
   | "error";
@@ -108,18 +110,21 @@ function codecFromExt(ext: string): string {
     case "mp3":
       return "MP3";
     case "wav":
+    case "wave":
       return "WAV";
     case "flac":
       return "FLAC";
     case "opus":
       return "Opus";
     case "ogg":
+    case "oga":
       return "OGG";
     case "m4a":
     case "aac":
       return "AAC";
     case "aiff":
     case "aif":
+    case "aifc":
       return "AIFF";
     default:
       return "Audio";
@@ -295,7 +300,13 @@ export function createMockBackend(opts: MockBackendOptions = {}): MockBackend {
       : { vocals: 0.64, drums: 0.78, bass: 0.56, guitar: 0.48, piano: 0, other: 0.36, mix: 0.72 };
   };
 
-  if (scene === "ready" || scene === "export" || scene === "settings" || scene === "update") {
+  if (
+    scene === "ready" ||
+    scene === "export" ||
+    scene === "split-again" ||
+    scene === "settings" ||
+    scene === "update"
+  ) {
     applyReadyPlaybackSnapshot(false);
   } else if (scene === "loop") {
     applyReadyPlaybackSnapshot(false);
@@ -341,16 +352,15 @@ export function createMockBackend(opts: MockBackendOptions = {}): MockBackend {
   let playbackTimer: ReturnType<typeof setInterval> | null = null;
   let lastTickWallMs = 0;
   const activeTimers = new Set<ReturnType<typeof setTimeout>>();
+  /** Splits under way, with the summary to put back if one is cancelled or fails. */
   const activeSplits = new Map<
     string,
-    {
-      cancelled: boolean;
-      prevStatus: Session["status"];
-      prevStems: StemInfo[];
-      prevSplit: Session["split"];
-    }
+    { cancelled: boolean; downloading: boolean; prevSplit: Session["split"] }
   >();
-  let downloadCancelled = false;
+  let runningExport: { cancelled: boolean } | null = null;
+  /** Requested downloads run one after the other. Raising the round cancels those of the last. */
+  let downloadQueue: Promise<void> = Promise.resolve();
+  let downloadRound = 0;
   let importCounter = 1;
 
   function emit<E extends EventName>(event: E, payload: Events[E]): void {
@@ -460,10 +470,13 @@ export function createMockBackend(opts: MockBackendOptions = {}): MockBackend {
         const now = Date.now();
         const dt = Math.max(0, (now - lastTickWallMs) / 1000);
         lastTickWallMs = now;
-        let nextPos = playback.positionSec + dt;
+        const prevPos = playback.positionSec;
+        let nextPos = prevPos + dt;
 
-        if (playback.loop && nextPos >= playback.loop.endSec) {
-          nextPos = playback.loop.startSec;
+        // A head placed beyond the loop plays on to the end of the song.
+        const { loop } = playback;
+        if (loop && prevPos < loop.endSec && nextPos >= loop.endSec) {
+          nextPos = loop.startSec;
         } else if (nextPos >= playback.durationSec) {
           playback.positionSec = playback.durationSec;
           playback.playing = false;
@@ -515,15 +528,16 @@ export function createMockBackend(opts: MockBackendOptions = {}): MockBackend {
     });
   }
 
+  /** Fetches one model. Like the engine, it leaves the final `models:changed` to the caller. */
   async function runModelDownload(modelId: string, shouldFail = false): Promise<boolean> {
     const model = models.find((m) => m.id === modelId);
     if (!model || model.installed) return true;
+    const round = downloadRound;
     const steps = 6;
     for (let i = 1; i <= steps; i++) {
       await new Promise<void>((resolve) => scheduleTimeout(resolve, 140));
-      if (downloadCancelled) {
+      if (round !== downloadRound) {
         model.downloadProgress = null;
-        emit("models:changed", models);
         return false;
       }
       const receivedBytes = Math.round((model.downloadBytes * i) / steps);
@@ -535,15 +549,48 @@ export function createMockBackend(opts: MockBackendOptions = {}): MockBackend {
       });
       if ((shouldFail || failModelDownloads) && i === 2) {
         model.downloadProgress = null;
-        model.installed = false;
-        emit("models:changed", models);
         return false;
       }
     }
     model.installed = true;
     model.downloadProgress = null;
-    emit("models:changed", models);
     return true;
+  }
+
+  /** Fetches models one by one, stopping at the first failure, then reports the new list once. */
+  async function runDownloadJob(modelIds: string[], shouldFail = false): Promise<boolean> {
+    let ok = true;
+    for (const id of modelIds) {
+      ok = await runModelDownload(id, shouldFail);
+      if (!ok) break;
+    }
+    emit("models:changed", models);
+    return ok;
+  }
+
+  /** Ends a split without new stems: the song goes back to how it was before. */
+  function endSplit(session: Session, error: string | null): void {
+    const tracker = activeSplits.get(session.id);
+    activeSplits.delete(session.id);
+    const hasStems = session.stems.length > 0;
+    session.status = hasStems ? "ready" : error !== null ? "failed" : "imported";
+    session.split = tracker?.prevSplit ?? null;
+    session.error = error;
+    emit("session:updated", session);
+    emit("library:changed", listSummaries());
+  }
+
+  /** Asks a split to stop. As in the engine, it takes a moment before it has. */
+  function requestSplitCancel(session: Session): void {
+    const tracker = activeSplits.get(session.id);
+    if (tracker?.cancelled) return;
+    if (tracker) tracker.cancelled = true;
+    scheduleTimeout(() => {
+      const isStillThere = sessions.get(session.id) === session;
+      if (isStillThere && activeSplits.get(session.id) === tracker) {
+        endSplit(session, null);
+      }
+    }, 300);
   }
 
   function completeInstrumentScan(session: Session): void {
@@ -620,11 +667,12 @@ export function createMockBackend(opts: MockBackendOptions = {}): MockBackend {
       const baseFrac = idx / stepCount;
       const span = 1 / stepCount;
 
+      tracker.downloading = step.stage === "downloading";
       if (step.stage === "downloading" && missing[missingIdx]) {
         const model = missing[missingIdx++];
         const subSteps = 5;
         for (let k = 1; k <= subSteps; k++) {
-          if (tracker.cancelled) return;
+          if (tracker.cancelled) break;
           const subFrac = baseFrac + (span * k) / subSteps;
           const receivedBytes = Math.round((model.downloadBytes * k) / subSteps);
           model.downloadProgress = k / subSteps;
@@ -647,13 +695,8 @@ export function createMockBackend(opts: MockBackendOptions = {}): MockBackend {
           );
           if (failModelDownloads && k === 2) {
             model.downloadProgress = null;
-            model.installed = false;
-            session.status = "failed";
-            session.error = COPY.modelDownloadFailed;
-            activeSplits.delete(session.id);
             emit("models:changed", models);
-            emit("session:updated", session);
-            emit("library:changed", listSummaries());
+            endSplit(session, COPY.modelDownloadFailed);
             return;
           }
         }
@@ -808,17 +851,14 @@ export function createMockBackend(opts: MockBackendOptions = {}): MockBackend {
           });
 
           if (missingScan.length > 0) {
-            downloadCancelled = false;
-            for (const mid of missingScan) {
-              const ok = await runModelDownload(mid, simulateFail);
-              if (!ok) {
-                const cur = sessions.get(id);
-                if (cur && cur.analysis === "pending") {
-                  cur.analysis = "unavailable";
-                  emit("session:updated", cur);
-                }
-                return;
+            const ok = await runDownloadJob(missingScan, simulateFail);
+            if (!ok) {
+              const cur = sessions.get(id);
+              if (cur && cur.analysis === "pending") {
+                cur.analysis = "unavailable";
+                emit("session:updated", cur);
               }
+              return;
             }
           }
 
@@ -965,6 +1005,9 @@ export function createMockBackend(opts: MockBackendOptions = {}): MockBackend {
         if (!s) {
           throw makeError("not_found", "That song is no longer in the library.");
         }
+        if (s.status === "splitting" || s.status === "queued") {
+          throw makeError("busy", "This song is already being split.");
+        }
         const neededIds = requiredModelIdsForSplit(options);
         const needed = neededIds
           .map((id) => models.find((m) => m.id === id))
@@ -978,26 +1021,20 @@ export function createMockBackend(opts: MockBackendOptions = {}): MockBackend {
           );
         }
 
-        const prevStatus = s.status === "ready" ? "ready" : "imported";
-        const prevStems = clone(s.stems);
-        const prevSplit = clone(s.split);
+        // The stems of an earlier split stay in place until the new ones are finished.
+        const prevSplit = s.stems.length > 0 ? s.split : null;
 
         s.status = "splitting";
         s.error = null;
         s.split = {
           mode: options.mode,
           quality: options.quality,
-          finishedAt: "",
+          finishedAt: new Date(getNowMs()).toISOString(),
           elapsedSec: 0,
           modelIds: neededIds,
         };
 
-        activeSplits.set(sessionId, {
-          cancelled: false,
-          prevStatus,
-          prevStems,
-          prevSplit,
-        });
+        activeSplits.set(sessionId, { cancelled: false, downloading: false, prevSplit });
 
         emit("session:updated", s);
         emit("library:changed", listSummaries());
@@ -1020,21 +1057,8 @@ export function createMockBackend(opts: MockBackendOptions = {}): MockBackend {
       case "cancel_split": {
         const { sessionId } = args as Commands["cancel_split"]["args"];
         const s = sessions.get(sessionId);
-        const tracker = activeSplits.get(sessionId);
-        if (tracker) {
-          tracker.cancelled = true;
-          activeSplits.delete(sessionId);
-        }
         if (s && (s.status === "splitting" || s.status === "queued")) {
-          s.status = tracker ? tracker.prevStatus : s.stems.length > 0 ? "ready" : "imported";
-          if (tracker) {
-            s.stems = tracker.prevStems;
-            s.split = tracker.prevSplit;
-          } else if (s.stems.length === 0) {
-            s.split = null;
-          }
-          emit("session:updated", s);
-          emit("library:changed", listSummaries());
+          requestSplitCancel(s);
         }
         return null as Commands[K]["result"];
       }
@@ -1184,7 +1208,24 @@ export function createMockBackend(opts: MockBackendOptions = {}): MockBackend {
         if (!s) {
           throw makeError("not_found", "That song is no longer in the library.");
         }
-        await new Promise<void>((resolve) => scheduleTimeout(resolve, 260));
+        if (options.stemIds.length === 0 && !options.includeMixdown) {
+          throw makeError("internal", "Choose at least one stem to export.");
+        }
+        // The app only writes to its default folder and to folders the user has picked.
+        if (!MOCK_EXPORT_DIRS.some((dir) => dir === options.destinationDir)) {
+          throw makeError("file_not_found", "That folder doesn't exist.");
+        }
+
+        const job = { cancelled: false };
+        runningExport = job;
+        for (let step = 0; step < 6 && !job.cancelled; step++) {
+          await new Promise<void>((resolve) => scheduleTimeout(resolve, 200));
+        }
+        if (runningExport === job) runningExport = null;
+        if (job.cancelled) {
+          throw makeError("cancelled", "Cancelled");
+        }
+
         const fmt = EXPORT_FORMATS.find((f) => f.value === options.format);
         const ext = fmt?.ext ?? "wav";
         const files = options.stemIds.map(
@@ -1202,6 +1243,11 @@ export function createMockBackend(opts: MockBackendOptions = {}): MockBackend {
           destinationDir: options.destinationDir,
           files,
         } as Commands[K]["result"];
+      }
+
+      case "cancel_export": {
+        if (runningExport) runningExport.cancelled = true;
+        return null as Commands[K]["result"];
       }
 
       case "prepare_drag": {
@@ -1228,24 +1274,23 @@ export function createMockBackend(opts: MockBackendOptions = {}): MockBackend {
             `${missingRestricted.name} requires accepting its licence terms before downloading.`,
           );
         }
-        downloadCancelled = false;
-        void (async () => {
-          for (const m of targets) {
-            if (downloadCancelled) break;
-            const ok = await runModelDownload(m.id, false);
-            if (!ok) break;
-          }
-          rescanWaitingSessionsIfReady();
-        })();
+        const round = downloadRound;
+        const ids = targets.map((m) => m.id);
+        downloadQueue = downloadQueue.then(async () => {
+          // A job cancelled while it waited is dropped without an event.
+          if (round !== downloadRound) return;
+          const ok = await runDownloadJob(ids);
+          if (ok) rescanWaitingSessionsIfReady();
+        });
         return null as Commands[K]["result"];
       }
 
       case "cancel_model_downloads": {
-        downloadCancelled = true;
-        for (const m of models) {
-          m.downloadProgress = null;
+        downloadRound++;
+        for (const [id, tracker] of activeSplits) {
+          const s = sessions.get(id);
+          if (s && tracker.downloading) requestSplitCancel(s);
         }
-        emit("models:changed", models);
         return null as Commands[K]["result"];
       }
 
@@ -1261,12 +1306,16 @@ export function createMockBackend(opts: MockBackendOptions = {}): MockBackend {
       }
 
       case "import_model_files": {
-        const { paths } = args as Commands["import_model_files"]["args"];
+        const { paths, acceptRestricted } = args as Commands["import_model_files"]["args"];
         const recognised: string[] = [];
+        let refused: ModelStatus | null = null;
         for (const p of paths) {
           const lower = fileNameFromPath(p).toLowerCase();
           for (const m of models) {
-            if (lower.includes(m.id)) {
+            if (!lower.includes(m.id)) continue;
+            if (m.restricted && acceptRestricted !== true) {
+              refused = m;
+            } else {
               m.installed = true;
               m.downloadProgress = null;
               recognised.push(m.id);
@@ -1275,6 +1324,12 @@ export function createMockBackend(opts: MockBackendOptions = {}): MockBackend {
         }
         if (recognised.length > 0) {
           emit("models:changed", models);
+        }
+        if (refused) {
+          throw makeError(
+            "terms_required",
+            `${refused.name} requires accepting its licence terms before it is added.`,
+          );
         }
         return recognised as Commands[K]["result"];
       }

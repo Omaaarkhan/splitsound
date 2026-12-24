@@ -4,7 +4,8 @@ import type { CommandName, Commands, EventName, Events, SourceId, SplitProgress 
 
 declare const __ENABLE_MOCK__: boolean | undefined;
 
-const ENABLE_MOCK = typeof __ENABLE_MOCK__ !== "undefined" ? __ENABLE_MOCK__ : true;
+/** False in the packaged app, where the mock and its demo data are left out of the bundle. */
+export const ENABLE_MOCK = typeof __ENABLE_MOCK__ !== "undefined" ? __ENABLE_MOCK__ : true;
 
 export type UnlistenFn = () => void;
 

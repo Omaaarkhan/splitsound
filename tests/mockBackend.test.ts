@@ -106,7 +106,12 @@ describe("mock backend state machine", () => {
     const mid = await backend.invoke("get_session", { sessionId: "velvet-static" });
     expect(mid.status).toBe("splitting");
 
+    // As in the engine, the command returns before the split has stopped.
     await backend.invoke("cancel_split", { sessionId: "velvet-static" });
+    const stopping = await backend.invoke("get_session", { sessionId: "velvet-static" });
+    expect(stopping.status).toBe("splitting");
+
+    await new Promise((r) => setTimeout(r, 120));
     const after = await backend.invoke("get_session", { sessionId: "velvet-static" });
     expect(after.status).toBe("imported");
   });
@@ -129,7 +134,7 @@ describe("mock backend state machine", () => {
       options: {
         stemIds: ["vocals", "drums"],
         format: "flac",
-        destinationDir: "/Users/demo/Desktop",
+        destinationDir: "/Users/demo/Desktop/Stems",
         includeMixdown: true,
       },
     });
@@ -262,5 +267,35 @@ describe("mock backend state machine", () => {
       "scnet_large",
       "htdemucs_6s",
     ]);
+  });
+
+  it("cancels an export and refuses folders the user has not picked", async () => {
+    backend = createMockBackend({ timeScale: 0.02 });
+    const options = {
+      stemIds: ["vocals" as const],
+      format: "wav24" as const,
+      destinationDir: "/Users/demo/Music/SplitSound",
+      includeMixdown: false,
+    };
+    const exporting = backend.invoke("export_stems", { sessionId: "golden-hour", options });
+    await backend.invoke("cancel_export", {});
+    await expect(exporting).rejects.toMatchObject<Partial<IpcError>>({ code: "cancelled" });
+
+    await expect(
+      backend.invoke("export_stems", {
+        sessionId: "golden-hour",
+        options: { ...options, destinationDir: "/etc" },
+      }),
+    ).rejects.toMatchObject<Partial<IpcError>>({ code: "file_not_found" });
+  });
+
+  it("adds model files and asks for consent for the restricted one", async () => {
+    backend = createMockBackend({ timeScale: 0.02 });
+    const paths = ["/tmp/scnet_large.onnx", "/tmp/htdemucs_6s.onnx"];
+    await expect(backend.invoke("import_model_files", { paths })).rejects.toMatchObject<
+      Partial<IpcError>
+    >({ code: "terms_required" });
+    const added = await backend.invoke("import_model_files", { paths, acceptRestricted: true });
+    expect(added).toContain("htdemucs_6s");
   });
 });

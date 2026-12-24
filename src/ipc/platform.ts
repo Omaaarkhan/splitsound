@@ -1,6 +1,6 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen } from "@tauri-apps/api/event";
-import { isTauriRuntime, type UnlistenFn } from "./client";
+import { ENABLE_MOCK, isTauriRuntime, type UnlistenFn } from "./client";
 import { AUDIO_EXTENSIONS } from "../utils/stems";
 
 interface DialogOpenOptions {
@@ -59,14 +59,9 @@ export async function pickDirectory(defaultPath?: string | null): Promise<string
     return null;
   }
 
-  // Deterministic browser fallback when running outside Tauri
-  const candidates = [
-    "/Users/demo/Music/SplitSound",
-    "/Users/demo/Desktop/Stems",
-    "/Users/demo/Documents/Projects",
-  ];
-  const currentIdx = defaultPath ? candidates.indexOf(defaultPath) : -1;
-  return candidates[(currentIdx + 1) % candidates.length];
+  if (!ENABLE_MOCK) return null;
+  const { pickMockDirectory } = await import("./mock/index");
+  return pickMockDirectory(defaultPath ?? null);
 }
 
 export async function pickAnyFiles(): Promise<string[]> {
@@ -104,15 +99,32 @@ export interface FileDropHandlers {
   onDrop: (paths: string[]) => void;
 }
 
+/**
+ * Stem files this window has offered to other apps. When one of them lands back on the
+ * window, the user let go of a stem and is not adding a song.
+ */
+const draggedOutPaths = new Set<string>();
+
+function withoutOwnFiles(paths: readonly string[]): string[] {
+  return paths.filter((path) => !draggedOutPaths.has(path));
+}
+
 export async function subscribeWindowFileDrop(handlers: FileDropHandlers): Promise<UnlistenFn> {
   if (isTauriRuntime()) {
+    // Only the enter and drop events say which files are being dragged.
+    let hasNewFiles = false;
     const unlisteners = await Promise.all([
-      tauriListen("tauri://drag-enter", () => handlers.onDragEnter()),
-      tauriListen("tauri://drag-over", () => handlers.onDragEnter()),
+      tauriListen<{ paths?: string[] }>("tauri://drag-enter", (event) => {
+        hasNewFiles = withoutOwnFiles(event.payload?.paths ?? []).length > 0;
+        if (hasNewFiles) handlers.onDragEnter();
+      }),
+      tauriListen("tauri://drag-over", () => {
+        if (hasNewFiles) handlers.onDragEnter();
+      }),
       tauriListen("tauri://drag-leave", () => handlers.onDragLeave()),
       tauriListen<{ paths?: string[] }>("tauri://drag-drop", (event) => {
         handlers.onDragLeave();
-        const paths = event.payload?.paths ?? [];
+        const paths = withoutOwnFiles(event.payload?.paths ?? []);
         if (paths.length > 0) {
           handlers.onDrop(paths);
         }
@@ -175,6 +187,9 @@ export async function subscribeWindowFileDrop(handlers: FileDropHandlers): Promi
 
 export async function startNativeStemDrag(paths: string[], iconDataUrl?: string): Promise<void> {
   if (!isTauriRuntime() || paths.length === 0) return;
+  for (const path of paths) {
+    draggedOutPaths.add(path);
+  }
   try {
     const { startDrag } = await import("@crabnebula/tauri-plugin-drag");
     const fallbackIcon =
