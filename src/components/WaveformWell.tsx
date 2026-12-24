@@ -1,4 +1,12 @@
-import { memo, useEffect, useMemo, useRef, type KeyboardEvent, type PointerEvent } from "react";
+import {
+  memo,
+  useEffect,
+  useMemo,
+  useRef,
+  type KeyboardEvent,
+  type MouseEvent,
+  type PointerEvent,
+} from "react";
 import type { Peaks, SourceId, StemId } from "../ipc/contract";
 import {
   acquirePlaybackAnimation,
@@ -13,7 +21,9 @@ import {
   drawWaveform,
   drawWaveformRibbons,
   isDecodedPeaks,
+  nextCutFraction,
   resolveCssColor,
+  subscribePixelRatio,
 } from "../utils/waveform";
 import { tip } from "./primitives/Tooltip";
 import "./WaveformWell.css";
@@ -28,6 +38,8 @@ interface TimeRulerProps {
   loop?: LoopRange | null;
   onSeek?: (positionSec: number) => void;
   onChangeLoop?: (loop: LoopRange | null) => void;
+  /** Forgets the marked section. */
+  onClearLoop?: () => void;
 }
 
 const MIN_LOOP_SEC = 1;
@@ -38,6 +50,7 @@ export const TimeRuler = memo(function TimeRuler({
   loop,
   onSeek,
   onChangeLoop,
+  onClearLoop,
 }: TimeRulerProps) {
   const rulerRef = useRef<HTMLDivElement | null>(null);
   const rulerRectRef = useRef<{ left: number; width: number }>({ left: 0, width: 1 });
@@ -210,8 +223,23 @@ export const TimeRuler = memo(function TimeRuler({
     }
   };
 
+  const handleDoubleClick = (e: MouseEvent<HTMLDivElement>) => {
+    if (!loop) return;
+    const sec = clientXToSec(e.clientX);
+    if (sec >= loop.startSec && sec <= loop.endSec) {
+      onClearLoop?.();
+    }
+  };
+
   const handleEdgeKeyDown = (edge: "start" | "end") => (e: KeyboardEvent<HTMLDivElement>) => {
     if (!loop || !onChangeLoop || durationSec <= 0) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === "Delete" || e.key === "Backspace") {
+      e.preventDefault();
+      e.stopPropagation();
+      onClearLoop?.();
+      return;
+    }
     const step = e.shiftKey ? 5 : 1;
     let nextStart = loop.startSec;
     let nextEnd = loop.endSec;
@@ -251,8 +279,11 @@ export const TimeRuler = memo(function TimeRuler({
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerUp}
+      onDoubleClick={handleDoubleClick}
       {...tip("Timeline", {
-        detail: "Click to jump, or drag across to loop a section.",
+        detail: loop
+          ? "Click to jump, or drag across to loop another section. Double-click the marked section to clear it."
+          : "Click to jump, or drag across to loop a section.",
         placement: "bottom",
       })}
     >
@@ -280,7 +311,7 @@ export const TimeRuler = memo(function TimeRuler({
             onPointerCancel={handlePointerUp}
             onKeyDown={handleEdgeKeyDown("start")}
             {...tip(`Loop start (${formatTime(loop.startSec)})`, {
-              detail: "Drag or use arrow keys to adjust.",
+              detail: "Drag or use arrow keys to adjust. Delete clears the loop.",
               placement: "bottom",
             })}
           />
@@ -303,7 +334,7 @@ export const TimeRuler = memo(function TimeRuler({
             onPointerCancel={handlePointerUp}
             onKeyDown={handleEdgeKeyDown("end")}
             {...tip(`Loop end (${formatTime(loop.endSec)})`, {
-              detail: "Drag or use arrow keys to adjust.",
+              detail: "Drag or use arrow keys to adjust. Delete clears the loop.",
               placement: "bottom",
             })}
           />
@@ -543,14 +574,13 @@ export const WaveformCanvas = memo(function WaveformCanvas({
     };
 
     const paint = () => {
-      if (animateSplit) {
-        const diff = targetCutRef.current - smoothCutRef.current;
-        if (Math.abs(diff) < 0.0005) {
-          smoothCutRef.current = targetCutRef.current;
-          stopSplitAnim();
-        } else {
-          smoothCutRef.current += diff * 0.12;
-        }
+      smoothCutRef.current = nextCutFraction(
+        smoothCutRef.current,
+        targetCutRef.current,
+        animateSplit,
+      );
+      if (smoothCutRef.current === targetCutRef.current) {
+        stopSplitAnim();
       }
 
       const { w, h, dpr } = sizeRef.current;
@@ -713,6 +743,7 @@ export const WaveformCanvas = memo(function WaveformCanvas({
     ro.observe(canvas);
 
     const unsubFrame = subscribePlaybackFrame(paint);
+    const unsubPixelRatio = subscribePixelRatio(syncSizeAndPaint);
     if (animateSplit && Math.abs(targetCutRef.current - smoothCutRef.current) >= 0.0005) {
       ensureSplitAnim();
     }
@@ -722,6 +753,7 @@ export const WaveformCanvas = memo(function WaveformCanvas({
       startSplitAnimRef.current = null;
       ro.disconnect();
       unsubFrame();
+      unsubPixelRatio();
       stopSplitAnim();
     };
   }, [source, decoded, audible, durationSec, splitOverlay]);
