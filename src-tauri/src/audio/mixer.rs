@@ -469,6 +469,23 @@ mod tests {
     }
 
     #[test]
+    fn a_seek_to_the_end_keeps_a_loop_that_ends_there_going() {
+        let stem = dc(0.5, 0.5, 50_000);
+        for start in [0, 10_000] {
+            let mut m = MixerCore::new(1, 50_000);
+            m.set_loop(Some((start, 50_000)));
+            m.play();
+            render(&mut m, &[&stem], &stem, 2_000);
+            m.seek(50_000);
+            let (out, o) = render(&mut m, &[&stem], &stem, 2_000);
+            assert!(!o.reached_end);
+            assert!(m.is_playing());
+            assert_eq!(m.position(), start + 1_999);
+            assert!(largest_step(&out) < CROSSFADE_STEP);
+        }
+    }
+
+    #[test]
     fn reaching_the_end_stops_at_the_end() {
         let a = dc(0.5, 0.5, 1_000);
         let mut m = MixerCore::new(1, 1_000);

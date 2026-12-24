@@ -703,7 +703,10 @@ pub mod mixer {
             // Fade out what follows the loop. A loop that ends where the track
             // ends has nothing after it and is joined directly, which is
             // seamless for a song made to loop.
-            let tail = (self.len - self.pos).min(u64::from(JUMP_FADE_FRAMES)) as u32;
+            let tail = self
+                .len
+                .saturating_sub(self.pos)
+                .min(u64::from(JUMP_FADE_FRAMES)) as u32;
             if tail == 0 {
                 self.pos = a;
             } else if self.jump.is_none() {
@@ -721,7 +724,7 @@ pub mod mixer {
         ///
         /// Playback wraps when the head reaches the loop end from inside. A
         /// head that is later moved past the end ([`MixerCore::seek`]) plays on
-        /// to the end of the track.
+        /// to the end of the track, unless that is where the loop ends as well.
         pub fn set_loop(&mut self, range: Option<(u64, u64)>) {
             self.loop_range = range.and_then(|(a, b)| {
                 let b = b.min(self.len);
@@ -1025,8 +1028,10 @@ pub mod mixer {
                 f += 1;
                 self.pos += 1;
 
+                // Nothing follows a loop that ends with the track, so a head
+                // moved to the very end is at the end of the loop too.
                 if let Some((a, b)) = self.loop_range
-                    && self.pos == b
+                    && (self.pos == b || (b == self.len && self.pos > b))
                 {
                     self.wrap_loop(a);
                 }
