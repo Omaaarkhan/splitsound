@@ -14,6 +14,7 @@ use std::path::Path;
 use crate::audio::db_to_gain;
 use crate::error::{Error, ErrorCode, Result};
 use crate::progress::{Progress, check_cancelled};
+use crate::wav::sync_file;
 
 /// Output format; `ExportFormat` in the UI contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -359,7 +360,7 @@ fn finish_flac_source<S: flacenc::source::Source>(
     out.write_all(&bytes).map_err(werr)?;
     drop(bytes);
     let file = out.into_inner().map_err(|e| werr(e.into_error()))?;
-    file.sync_all().map_err(werr)?;
+    sync_file(&file).map_err(werr)?;
     drop(file);
     tmp.persist(dst).map_err(werr)
 }
@@ -425,7 +426,7 @@ fn stream_mp3_chunks(
         .map_err(|e| err(&e))?;
     out.write_all(&enc_buf).map_err(werr)?;
     let file = out.into_inner().map_err(|e| werr(e.into_error()))?;
-    file.sync_all().map_err(werr)?;
+    sync_file(&file).map_err(werr)?;
     drop(file);
     tmp.persist(dst).map_err(werr)
 }
@@ -490,7 +491,7 @@ pub fn export_audio(
             write_wav_pcm(&mut out, samples, channels, sample_rate, bits, progress)
                 .map_err(werr)??;
             let file = out.into_inner().map_err(|e| werr(e.into_error()))?;
-            file.sync_all().map_err(werr)?;
+            sync_file(&file).map_err(werr)?;
             drop(file);
             tmp.persist(dst).map_err(werr)
         }
@@ -601,7 +602,7 @@ pub fn export_mixdown_streaming(
                 .map_err(werr)??;
             }
             let file = out.into_inner().map_err(|e| werr(e.into_error()))?;
-            file.sync_all().map_err(werr)?;
+            sync_file(&file).map_err(werr)?;
             drop(file);
             tmp.persist(dst).map_err(werr)
         }

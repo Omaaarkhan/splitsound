@@ -263,6 +263,59 @@ pub(crate) fn create_temp_sibling(path: &Path) -> std::io::Result<(TempFile, Fil
     ))
 }
 
+/// Asks the system to put `file` on disk before it is renamed into place.
+///
+/// Some file systems, network shares above all, cannot do that and say so
+/// although every write went through. That is not a reason to throw the file
+/// away: the sync only guards against losing power. Errors about the data
+/// itself, such as a full disk, are returned.
+pub(crate) fn sync_file(file: &File) -> std::io::Result<()> {
+    match file.sync_all() {
+        Err(e) if is_sync_unsupported(&e) => plain_fsync(file),
+        result => result,
+    }
+}
+
+/// Whether `error`, from a sync, only means that the file system has no such
+/// operation.
+fn is_sync_unsupported(error: &std::io::Error) -> bool {
+    // "Inappropriate ioctl for device", which has no `ErrorKind`. Some macOS
+    // file systems answer the full sync with it.
+    const ENOTTY: i32 = 25;
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput
+    ) || (cfg!(unix) && error.raw_os_error() == Some(ENOTTY))
+}
+
+/// The second try after an unsupported sync. On Apple systems `sync_all`
+/// flushes the drive's own cache as well (`F_FULLFSYNC`), which shares tend to
+/// refuse; a plain `fsync` still reports writes the server could not keep.
+#[cfg(target_vendor = "apple")]
+fn plain_fsync(file: &File) -> std::io::Result<()> {
+    use std::ffi::c_int;
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn fsync(fd: c_int) -> c_int;
+    }
+    // SAFETY: `file` keeps the descriptor open for the duration of the call.
+    if unsafe { fsync(file.as_raw_fd()) } == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if is_sync_unsupported(&error) {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+/// Elsewhere `sync_all` is already the plain sync.
+#[cfg(not(target_vendor = "apple"))]
+fn plain_fsync(_: &File) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Atomically copies `src` to `dst` via an unpredictable sibling temp file.
 /// Uses `std::fs::copy` onto a fresh non-existent path so macOS APFS takes
 /// the kernel `clonefile` copy-on-write fast path and Linux uses
@@ -440,7 +493,7 @@ impl WavWriter {
         ))
         .map_err(werr)?;
         if sync {
-            file.sync_all().map_err(werr)?;
+            sync_file(&file).map_err(werr)?;
         }
         drop(file);
         if let Some(tmp) = self.tmp.take() {
@@ -857,6 +910,54 @@ mod tests {
             .collect();
         let right: Vec<f32> = left.iter().map(|v| -v * 0.5).collect();
         Stereo::from_channels(left, right)
+    }
+
+    #[test]
+    fn only_a_missing_sync_operation_is_tolerated() {
+        use std::io::{Error, ErrorKind};
+        assert!(is_sync_unsupported(&Error::from(ErrorKind::Unsupported)));
+        for kind in [
+            ErrorKind::StorageFull,
+            ErrorKind::QuotaExceeded,
+            ErrorKind::PermissionDenied,
+            ErrorKind::Other,
+        ] {
+            assert!(!is_sync_unsupported(&Error::from(kind)), "{kind:?}");
+        }
+        #[cfg(unix)]
+        {
+            const EIO: i32 = 5;
+            const EINVAL: i32 = 22;
+            const ENOTTY: i32 = 25;
+            const ENOSPC: i32 = 28;
+            const ENOTSUP: i32 = if cfg!(target_vendor = "apple") {
+                45
+            } else {
+                95
+            };
+            for code in [EINVAL, ENOTTY, ENOTSUP] {
+                assert!(is_sync_unsupported(&Error::from_raw_os_error(code)));
+            }
+            for code in [EIO, ENOSPC] {
+                assert!(!is_sync_unsupported(&Error::from_raw_os_error(code)));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_synced_is_still_kept() {
+        // A pipe stands in for a share: writing works, `fsync` is EINVAL.
+        let (_reader, writer) = std::io::pipe().unwrap();
+        let file = File::from(std::os::fd::OwnedFd::from(writer));
+        // macOS has other words for the full sync of a pipe, so only the
+        // fallback is tried there.
+        let result = if cfg!(target_vendor = "apple") {
+            plain_fsync(&file)
+        } else {
+            sync_file(&file)
+        };
+        result.unwrap();
     }
 
     #[test]
