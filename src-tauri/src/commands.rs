@@ -5,6 +5,7 @@
 //! the async runtime never stall. Arguments arrive camelCase and are
 //! validated by `AppCore` before any path is built from them.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tauri::{AppHandle, State};
@@ -186,6 +187,20 @@ pub async fn playback_set_loop(core: Core<'_>, r#loop: Option<LoopRange>) -> Ipc
 
 /* Export */
 
+/// A folder the user picked, or the app's own default export folder. The
+/// default may not exist yet; the export creates it.
+pub(crate) fn check_export_dir(
+    core: &AppCore,
+    picked: &PickedPaths,
+    dir: &str,
+) -> IpcResult<PathBuf> {
+    let path = Path::new(dir);
+    if core.is_default_export_dir(path) {
+        return Ok(path.to_path_buf());
+    }
+    picked.check(dir, true)
+}
+
 #[tauri::command]
 pub(crate) async fn export_stems(
     core: Core<'_>,
@@ -193,9 +208,15 @@ pub(crate) async fn export_stems(
     session_id: String,
     mut options: ExportOptions,
 ) -> IpcResult<ExportResult> {
-    let dir = picked.check(&options.destination_dir, true)?;
+    let dir = check_export_dir(&core, &picked, &options.destination_dir)?;
     options.destination_dir = dir.to_string_lossy().into_owned();
     blocking(&core, move |c| c.export_stems(&session_id, options)).await
+}
+
+#[tauri::command]
+pub async fn cancel_export(core: Core<'_>) -> IpcResult<()> {
+    core.cancel_export();
+    Ok(())
 }
 
 #[tauri::command]
@@ -230,8 +251,11 @@ pub async fn download_models(
 
 #[tauri::command]
 pub async fn cancel_model_downloads(core: Core<'_>) -> IpcResult<()> {
-    core.cancel_model_downloads();
-    Ok(())
+    blocking(&core, |c| {
+        c.cancel_model_downloads();
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -244,6 +268,7 @@ pub(crate) async fn import_model_files(
     core: Core<'_>,
     picked: State<'_, PickedPaths>,
     paths: Vec<String>,
+    accept_restricted: Option<bool>,
 ) -> IpcResult<Vec<String>> {
     let paths = paths
         .iter()
@@ -253,7 +278,10 @@ pub(crate) async fn import_model_files(
                 .map(|p| p.to_string_lossy().into_owned())
         })
         .collect::<IpcResult<Vec<_>>>()?;
-    blocking(&core, move |c| c.import_model_files(&paths)).await
+    blocking(&core, move |c| {
+        c.import_model_files(&paths, accept_restricted.unwrap_or(false))
+    })
+    .await
 }
 
 /* Settings and system */
@@ -270,7 +298,9 @@ pub(crate) async fn update_settings(
     mut patch: SettingsPatch,
 ) -> IpcResult<Settings> {
     if let Some(Some(dir)) = &mut patch.export_dir {
-        *dir = picked.check(dir, true)?.to_string_lossy().into_owned();
+        *dir = check_export_dir(&core, &picked, dir)?
+            .to_string_lossy()
+            .into_owned();
     }
     blocking(&core, move |c| c.update_settings(patch)).await
 }
@@ -302,9 +332,16 @@ pub(crate) async fn check_for_update(
 
 #[tauri::command]
 pub(crate) async fn install_update(
+    core: Core<'_>,
     app: AppHandle,
     updater: State<'_, crate::updates::Updates>,
 ) -> IpcResult<()> {
+    // Installing restarts the app, on Windows without asking anyone.
+    if core.has_active_work() {
+        return Err(IpcError::busy(
+            "A split or an export is still running. Update when it has finished, or cancel it first.",
+        ));
+    }
     updater.install(&app).await
 }
 
@@ -332,6 +369,7 @@ pub const NAMES: &[&str] = &[
     "playback_set_source",
     "playback_set_loop",
     "export_stems",
+    "cancel_export",
     "prepare_drag",
     "list_models",
     "download_models",
@@ -372,6 +410,7 @@ macro_rules! splitsound_handler {
             $crate::commands::playback_set_source,
             $crate::commands::playback_set_loop,
             $crate::commands::export_stems,
+            $crate::commands::cancel_export,
             $crate::commands::prepare_drag,
             $crate::commands::list_models,
             $crate::commands::download_models,

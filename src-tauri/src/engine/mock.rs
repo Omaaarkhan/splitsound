@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use super::{
     CancelToken, DecodedTrack, Engine, EngineConfig, EngineError, EngineProgress, EngineResult,
-    ExportJob, HardwareInfo, ScanOutcome, ScanResult, SplitOutput, SplitPlan, SplitRequest,
-    StemAnalysis,
+    ExportItem, ExportJob, HardwareInfo, ScanOutcome, ScanResult, SplitOutput, SplitPlan,
+    SplitRequest, StemAnalysis, discard_exported,
 };
 use crate::audio::filters::Chain;
 use crate::audio::mapped::MappedWav;
@@ -312,6 +312,45 @@ impl Drop for AtomicWav {
 }
 
 impl MockEngine {
+    fn export_item(
+        item: &ExportItem,
+        format: WriteFormat,
+        cancel: &CancelToken,
+    ) -> EngineResult<PathBuf> {
+        let maps = item
+            .sources
+            .iter()
+            .map(|(p, g)| MappedWav::open(p).map(|m| (m, *g)))
+            .collect::<io::Result<Vec<_>>>()
+            .map_err(|e| io_err("read a stem", e))?;
+        let len = maps
+            .iter()
+            .map(|(m, _)| m.samples().len())
+            .max()
+            .unwrap_or(0);
+        let mut out =
+            AtomicWav::create(&item.dest, format).map_err(|e| io_err("write the export", e))?;
+        let mut buf = vec![0f32; CHUNK * 2];
+        let mut off = 0;
+        while off < len {
+            if cancel.is_cancelled() {
+                return Err(EngineError::cancelled());
+            }
+            let n = (len - off).min(CHUNK * 2);
+            let b = &mut buf[..n];
+            b.fill(0.0);
+            for (m, g) in &maps {
+                let s = m.samples();
+                for (k, x) in b.iter_mut().enumerate() {
+                    *x += s.get(off + k).copied().unwrap_or(0.0) * g;
+                }
+            }
+            out.write(b).map_err(|e| io_err("write the export", e))?;
+            off += n;
+        }
+        out.finish().map_err(|e| io_err("write the export", e))
+    }
+
     fn analyse_stem(
         &self,
         stem: StemId,
@@ -720,38 +759,13 @@ impl Engine for MockEngine {
         };
         let mut done = Vec::new();
         for item in &job.items {
-            let maps = item
-                .sources
-                .iter()
-                .map(|(p, g)| MappedWav::open(p).map(|m| (m, *g)))
-                .collect::<io::Result<Vec<_>>>()
-                .map_err(|e| io_err("read a stem", e))?;
-            let len = maps
-                .iter()
-                .map(|(m, _)| m.samples().len())
-                .max()
-                .unwrap_or(0);
-            let mut out =
-                AtomicWav::create(&item.dest, format).map_err(|e| io_err("write the export", e))?;
-            let mut buf = vec![0f32; CHUNK * 2];
-            let mut off = 0;
-            while off < len {
-                if cancel.is_cancelled() {
-                    return Err(EngineError::cancelled());
+            match Self::export_item(item, format, cancel) {
+                Ok(file) => done.push(file),
+                Err(error) => {
+                    discard_exported(&done);
+                    return Err(error);
                 }
-                let n = (len - off).min(CHUNK * 2);
-                let b = &mut buf[..n];
-                b.fill(0.0);
-                for (m, g) in &maps {
-                    let s = m.samples();
-                    for (k, x) in b.iter_mut().enumerate() {
-                        *x += s.get(off + k).copied().unwrap_or(0.0) * g;
-                    }
-                }
-                out.write(b).map_err(|e| io_err("write the export", e))?;
-                off += n;
             }
-            done.push(out.finish().map_err(|e| io_err("write the export", e))?);
         }
         Ok(done)
     }
@@ -823,35 +837,32 @@ impl Engine for MockEngine {
         Ok(())
     }
 
-    fn import_model_files(&self, paths: &[PathBuf]) -> EngineResult<Vec<String>> {
+    fn import_model_file(
+        &self,
+        path: &Path,
+        accept_restricted: bool,
+    ) -> EngineResult<Option<String>> {
         // The mock can't check digests; it recognises `<model id>.onnx` or
         // `<model id>.onnx.zst` by name only. The real engine accepts files
         // only if their SHA-256 matches the pinned manifest.
-        let mut found = Vec::new();
-        for p in paths {
-            let name = p
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let id = name.trim_end_matches(".zst").trim_end_matches(".onnx");
-            if let Some(m) = CATALOG.iter().find(|m| m.id == id)
-                && !found.contains(&m.id.to_string())
-            {
-                if m.restricted {
-                    return Err(EngineError::new(
-                        ErrorCode::TermsRequired,
-                        format!("{} needs your agreement to its terms.", m.name),
-                    ));
-                }
-                found.push(m.id.to_string());
-            }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let id = name.trim_end_matches(".zst").trim_end_matches(".onnx");
+        let Some(m) = CATALOG.iter().find(|m| m.id == id) else {
+            return Ok(None);
+        };
+        if m.restricted && !accept_restricted {
+            return Err(EngineError::new(
+                ErrorCode::TermsRequired,
+                format!("{} needs your agreement to its terms.", m.name),
+            ));
         }
-        if !found.is_empty() {
-            let mut set = lock(&self.installed);
-            set.extend(found.iter().cloned());
-            self.save_installed(&set);
-        }
-        Ok(found)
+        let mut set = lock(&self.installed);
+        set.insert(m.id.into());
+        self.save_installed(&set);
+        Ok(Some(m.id.into()))
     }
 
     fn hardware(&self) -> HardwareInfo {

@@ -205,6 +205,16 @@ pub struct ExportJob {
     pub items: Vec<ExportItem>,
 }
 
+/// Deletes files that an export finished before it failed or was cancelled.
+/// Only pass files this export made: whatever was there before has to stay.
+pub fn discard_exported(files: &[PathBuf]) {
+    for file in files {
+        if let Err(e) = crate::util::remove_file_retry(file) {
+            log::warn!("couldn't remove the export {}: {e}", file.display());
+        }
+    }
+}
+
 /// What [`Engine::hardware`] reports.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HardwareInfo {
@@ -257,7 +267,9 @@ pub trait Engine: Send + Sync + 'static {
     }
 
     /// Writes every item of `job` in `job.format`. Returns the files written.
-    /// `unsupported_format` if the format can't be produced.
+    /// `unsupported_format` if the format can't be produced. All or nothing:
+    /// on the first error or a cancel the other items stop, and the files
+    /// already finished are deleted again with [`discard_exported`].
     fn export(&self, job: &ExportJob, cancel: &CancelToken) -> EngineResult<Vec<PathBuf>>;
 
     /// Every model the engine knows, with install state. `download_progress`
@@ -277,9 +289,15 @@ pub trait Engine: Send + Sync + 'static {
 
     fn remove_model(&self, id: &str) -> EngineResult<()>;
 
-    /// Installs model files the user downloaded by hand, accepting only
-    /// files that match a pinned digest. Returns the ids recognised.
-    fn import_model_files(&self, paths: &[PathBuf]) -> EngineResult<Vec<String>>;
+    /// Installs a model file the user downloaded by hand, accepting only a
+    /// file that matches a pinned digest. Returns the id of its model, or
+    /// `None` if the file isn't recognised. `terms_required` if the model is
+    /// restricted and `accept_restricted` is false.
+    fn import_model_file(
+        &self,
+        path: &Path,
+        accept_restricted: bool,
+    ) -> EngineResult<Option<String>>;
 
     fn configure_threads(&self, _threads: u32) {}
 
