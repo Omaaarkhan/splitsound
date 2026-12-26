@@ -110,6 +110,8 @@ jobs:
         run: npm audit --audit-level=high
       - name: Lockfile only uses the npm registry
         run: node scripts/check-lockfile.mjs
+      - name: Tauri's npm package and crate versions match
+        run: node scripts/check-tauri-versions.mjs
       - name: Workflows pin every action to a commit
         run: node scripts/check-workflows.mjs
 
